@@ -360,25 +360,30 @@ def ask_render_preferences(default_year):
     print("VIDEO PREFERENCES (Press ENTER for Recommended)")
     print("-" * 60)
 
-    # 1. Render Mode (Full Video vs Full Quality 20-sec Test)
-    print("1. Render Mode (Always Full HD 1080x1920 @ 30 fps):")
-    print("   [1] Full Video        (Full length - Recommended)")
-    print("   [2] Full Quality Test (20 sec HD test video)")
-    mode = input("   Choose [1-2] (default 1): ").strip()
+    # 1. Speed (always asked so Test Mode matches exact final speed)
+    print("1. Video Speed / Pace:")
+    print("   [1] Recommended  (~75s full  - balanced, smooth cinematic pace)")
+    print("   [2] Slow         (~100s full - relaxed, easy to read every road)")
+    print("   [3] Medium       (~60s full  - classic Instagram Reel length)")
+    print("   [4] Fast         (~45s full  - energetic, quick highlights)")
+    sp = input("   Choose [1-4] (default 1): ").strip()
+    speed_map = {"1": 68, "2": 92, "3": 53, "4": 39}
+    speed_names = {"1": "Recommended", "2": "Slow", "3": "Medium", "4": "Fast"}
+    full_main_sec = speed_map.get(sp, 68)
+    speed_label = speed_names.get(sp, "Recommended")
 
-    if mode == "2":
-        main_sec, outro_sec = 16, 4
-        out_path = os.path.join(BASE_DIR, f"{default_year}_travel_test_20s.mp4")
+    # 2. Render Mode (Full Video vs 20-sec Full-HD Test at the exact chosen speed)
+    print("\n2. Render Mode (Always Full HD 1080x1920 @ 30 fps):")
+    print("   [1] Full Video        (Complete timeline - Recommended)")
+    print("   [2] Full Quality Test (Best 20s highlight at your exact chosen speed)")
+    mode = input("   Choose [1-2] (default 1): ").strip()
+    test_mode = (mode == "2")
+
+    if test_mode:
+        render_main_sec, outro_sec = 16, 4
+        out_path = os.path.join(BASE_DIR, f"{default_year}_travel_test_20s_{speed_label.lower()}.mp4")
     else:
-        print("\n2. Video Speed / Duration:")
-        print("   [1] Recommended  (~75s  - balanced, smooth cinematic pace)")
-        print("   [2] Slow         (~100s - relaxed, easy to read every road)")
-        print("   [3] Medium       (~60s  - classic Instagram Reel length)")
-        print("   [4] Fast         (~45s  - energetic, quick highlights)")
-        sp = input("   Choose [1-4] (default 1): ").strip()
-        speed_map = {"1": 68, "2": 92, "3": 53, "4": 39}
-        main_sec = speed_map.get(sp, 68)
-        outro_sec = 7
+        render_main_sec, outro_sec = full_main_sec, 7
         out_path = os.path.join(BASE_DIR, f"{default_year}_travel.mp4")
 
     # Tagline
@@ -409,14 +414,17 @@ def ask_render_preferences(default_year):
 
     print("\n" + "-" * 60)
     print(f"  Output   : {os.path.basename(out_path)}")
-    print(f"  Duration : {main_sec + outro_sec}s | Quality: 1080x1920 @ 30 fps (Full HD)")
+    print(f"  Speed    : {speed_label} | Duration: {render_main_sec + outro_sec}s {'(20s Test Clip)' if test_mode else '(Full)'}")
+    print("  Quality  : 1080x1920 @ 30 fps (Full HD)")
     print(f"  Tagline  : {tagline}")
     print(f"  Labels   : {'On' if show_labels else 'Off'} | Music: {os.path.basename(music_file) if music_file else 'None'}")
     print("-" * 60)
 
     return {
-        "main_sec": main_sec,
+        "full_main_sec": full_main_sec,
+        "main_sec": render_main_sec,
         "outro_sec": outro_sec,
+        "test_mode": test_mode,
         "tagline": tagline,
         "show_labels": show_labels,
         "width": 1080,
@@ -573,9 +581,51 @@ def find_ffmpeg():
     )
 
 
+def find_best_window(points, weights, cum_km, pins, full_main_frames, clip_frames):
+    """Find the most interesting contiguous slice of the timeline that fits in clip_frames at exact full-video speed."""
+    total_w = weights[-1]
+    clip_w = total_w * min(1.0, clip_frames / max(full_main_frames, 1))
+    if clip_w >= total_w * 0.98:
+        return 0.0, 0
+
+    pin_indices = {info["hit_idx"] for info in pins.values()}
+    best_score = -1.0
+    best_start_w = 0.0
+    best_start_idx = 0
+
+    steps = 60
+    max_start_w = max(0.0, total_w - clip_w)
+    for s in range(steps + 1):
+        sw = (s / steps) * max_start_w
+        ew = sw + clip_w
+
+        # Find start & end point indices
+        i0 = int(np.searchsorted(weights, sw, side="left"))
+        i1 = int(np.searchsorted(weights, ew, side="right"))
+        i0 = min(i0, len(points) - 1)
+        i1 = min(max(i1, i0 + 1), len(points) - 1)
+
+        places = {
+            points[j]["place"] for j in range(i0, i1 + 1)
+            if points[j]["place"] and not any(rw in points[j]["place"].lower() for rw in ROAD_KEYWORDS)
+        }
+        pin_hits = sum(1 for j in range(i0, i1 + 1) if j in pin_indices)
+        km_span = cum_km[i1] - cum_km[i0]
+
+        # Score favors rich variety of places + destination pins + solid movement
+        score = len(places) * 18.0 + pin_hits * 28.0 + min(km_span, 350.0) * 0.35
+        if score > best_score:
+            best_score = score
+            best_start_w = sw
+            best_start_idx = i0
+
+    return best_start_w, best_start_idx
+
+
 def render_video(points, year, cfg):
     W, H, FPS = cfg["width"], cfg["height"], cfg["fps"]
     S = W / 1080.0
+    full_main_frames = cfg.get("full_main_sec", cfg["main_sec"]) * FPS
     main_frames = cfg["main_sec"] * FPS
     outro_frames = cfg["outro_sec"] * FPS
     total_frames = main_frames + outro_frames
@@ -637,6 +687,18 @@ def render_video(points, year, cfg):
         ),
     )
 
+    start_w = 0.0
+    start_idx = 0
+    if cfg.get("test_mode"):
+        start_w, start_idx = find_best_window(points, weights, cum_km, pins, full_main_frames, main_frames)
+        end_w = min(total_w, start_w + (main_frames / max(full_main_frames, 1)) * total_w)
+        end_idx = min(int(np.searchsorted(weights, end_w, side="right")), len(points) - 1)
+        print(
+            f"\n  Selected best 20s highlight: "
+            f"{points[start_idx]['dt'].strftime('%b %d')} - {points[end_idx]['dt'].strftime('%b %d')} "
+            f"({cum_km[end_idx] - cum_km[start_idx]:,.1f} km at exact full-video speed)"
+        )
+
     print(f"\n[Step 3/4] Rendering {total_frames:,} frames ({cfg['main_sec'] + cfg['outro_sec']}s @ {W}x{H})...")
 
     session = requests.Session()
@@ -678,14 +740,14 @@ def render_video(points, year, cfg):
 
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    cam_lat, cam_lon, cam_zoom = points[0]["lat"], points[0]["lon"], smooth_zooms[0]
-    idx = 0
+    cam_lat, cam_lon, cam_zoom = points[start_idx]["lat"], points[start_idx]["lon"], smooth_zooms[start_idx]
+    idx = start_idx
     trail = []
     t0 = time.time()
 
     for f in range(total_frames):
         if f < main_frames:
-            target_w = (f / max(main_frames - 1, 1)) * total_w
+            target_w = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
             while idx < len(points) - 2 and weights[idx + 1] < target_w:
                 idx += 1
             seg_w = max(weights[idx + 1] - weights[idx], 1e-6)
@@ -851,5 +913,32 @@ if __name__ == "__main__":
     chosen_jsons, merged_flag = select_json_files(all_jsons)
     pts, yr = load_timeline_points(chosen_jsons)
     pts = maybe_interpolate_straight_lines(pts, merged_flag, yr)
-    prefs = ask_render_preferences(yr)
-    render_video(pts, yr, prefs)
+    while True:
+        prefs = ask_render_preferences(yr)
+        render_video(pts, yr, prefs)
+
+        if not prefs.get("test_mode"):
+            break
+
+        print("=" * 60)
+        print("  20s TEST VIDEO COMPLETE! Open and review it now:")
+        print(f"  {prefs['out_path']}")
+        print("=" * 60)
+        print("What would you like to do next?")
+        print("  [1] Approved! Render the FULL video with these exact settings")
+        print("  [2] Change speed / preferences and run another 20s test")
+        print("  [3] Exit")
+        nxt = input("  Choose [1-3] (default 1): ").strip()
+
+        if nxt == "" or nxt == "1":
+            prefs["test_mode"] = False
+            prefs["main_sec"] = prefs["full_main_sec"]
+            prefs["outro_sec"] = 7
+            prefs["out_path"] = os.path.join(BASE_DIR, f"{yr}_travel.mp4")
+            print("\nStarting FULL video render with your approved settings...")
+            render_video(pts, yr, prefs)
+            break
+        elif nxt == "2":
+            continue
+        else:
+            break
