@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import json
 import math
 import os
@@ -31,12 +32,13 @@ OSRM_URL = (
     "https://router.project-osrm.org/route/v1/driving/"
     "{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=full&geometries=geojson"
 )
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 EOX_CREDIT = (
     "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH "
-    "(Copernicus 2024) | Labels: Esri"
+    "(Copernicus 2024) | Labels: Esri & OpenStreetMap"
 )
 
-GAP_THRESHOLD_KM = 2.5  # Straight-line jumps larger than this trigger road-snap offer
+GAP_THRESHOLD_KM = 2.5
 
 MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 MONTH_COLORS = [
@@ -122,8 +124,19 @@ def turn_angle_deg(b1, b2):
     return min(diff, 360.0 - diff)
 
 
+def simplify_place_for_ticker(place_str):
+    """Keep bottom-middle location concise and focused on main areas so it never wraps or crowds."""
+    if not place_str:
+        return ""
+    s = place_str.strip()
+    # Shorten long airport / compound names cleanly
+    s = s.replace("International Airport", "Airport")
+    if " / " in s:
+        s = s.split(" / ")[0].strip() + ("," + s.split(",", 1)[1] if "," in s else "")
+    return s
+
+
 def find_json_files():
-    # Non-recursive: ignores raw/ or any subfolders
     files = sorted(glob.glob(os.path.join(BASE_DIR, "*.json")))
     if not files:
         raise FileNotFoundError(f"No .json files found in '{BASE_DIR}'")
@@ -160,7 +173,6 @@ def load_timeline_points(selected_files):
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
-        # Format 1: Pre-merged / audited JSON ({"points": [...]})
         if "points" in data and isinstance(data["points"], list):
             if data.get("year"):
                 year_detected = data["year"]
@@ -174,7 +186,6 @@ def load_timeline_points(selected_files):
                         "lon": float(p["lon"]),
                         "place": str(p.get("place", "")).strip(),
                     })
-        # Format 2: Standard Android Timeline export ({"semanticSegments": [...]})
         elif "semanticSegments" in data:
             for seg in data.get("semanticSegments", []):
                 for tp in seg.get("timelinePath", []):
@@ -260,7 +271,7 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
         return points
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "TimelineRoadRouter/5.0"})
+    session.headers.update({"User-Agent": "TimelineRoadRouter/6.0"})
     gap_set = {idx for idx, _ in gaps}
     routed = [points[0]]
     t0 = time.time()
@@ -324,14 +335,92 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
     return routed
 
 
-def auto_detect_pins(points, max_pins=8):
+def fetch_osm_map_landmarks(points, session):
     """
-    Pick major destinations from the JSON's 'place' labels, prioritizing places where
-    you actually stopped/stayed (dwell time) rather than drive-through towns.
+    Fetch real cities, towns, major suburbs, and airports inside the route bounding box
+    from OpenStreetMap (Overpass API) and cache locally so important places show on the map
+    even if not visited.
+    """
+    os.makedirs(TILE_CACHE_DIR, exist_ok=True)
+    lats = [p["lat"] for p in points]
+    lons = [p["lon"] for p in points]
+    s_lat = round(min(lats) - 0.18, 2)
+    n_lat = round(max(lats) + 0.18, 2)
+    w_lon = round(min(lons) - 0.18, 2)
+    e_lon = round(max(lons) + 0.18, 2)
+
+    key = hashlib.md5(f"{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
+    cache_path = os.path.join(TILE_CACHE_DIR, f"osm_places_{key}.json")
+
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    print("  Fetching nearby cities & major landmarks from OpenStreetMap (cached once)...")
+    query = f"""
+    [out:json][timeout:20];
+    (
+      node["place"~"^(city|town|suburb)$"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
+      node["aeroway"="aerodrome"]["iata"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
+    );
+    out body;
+    """
+    landmarks = []
+    try:
+        r = session.post(OVERPASS_URL, data={"data": query}, timeout=22)
+        if r.status_code == 200:
+            els = r.json().get("elements", [])
+            seen_names = set()
+            for el in els:
+                tags = el.get("tags", {})
+                name = (tags.get("name:en") or tags.get("name") or "").strip()
+                if not name or len(name) > 26:
+                    continue
+                low = name.lower()
+                if low in seen_names:
+                    continue
+                seen_names.add(low)
+                ptype = tags.get("place", "airport" if tags.get("aeroway") else "suburb")
+                # Tier: 1=city (always visible), 2=town/airport (visible z>=8.5), 3=suburb (visible z>=11.4)
+                tier = 1 if ptype == "city" else (2 if ptype in ("town", "airport") else 3)
+                landmarks.append({
+                    "name": name,
+                    "lat": float(el["lat"]),
+                    "lon": float(el["lon"]),
+                    "tier": tier,
+                })
+            # Sort higher importance first so collision avoidance favors cities > towns > suburbs
+            landmarks.sort(key=lambda x: (x["tier"], x["name"]))
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(landmarks, f)
+            print(f"  Cached {len(landmarks)} map cities & landmarks.")
+    except Exception:
+        print("  (Skipped OSM landmark fetch - using Esri map labels only.)")
+
+    return landmarks
+
+
+def auto_detect_pins(points, max_pins=14):
+    """
+    Improved destination detector:
+    - Picks ALL meaningful visited places from the JSON (not blocked by broad city fallbacks).
+    - Scores by dwell time + visit frequency + distance, and uses a small 2.5 km cluster radius
+      so nearby major spots (e.g. Bahria Town, Askari 11, Mangla Dam, Dina, Airport, Margalla Hills)
+      are all preserved. Screen-space collision avoidance prevents label overlap during rendering.
     """
     place_coords = defaultdict(list)
     place_dwell_min = defaultdict(float)
     first_seen = {}
+
+    # Detect broad city names that also appear as ", <City>" suffixes (e.g. "Lahore", "Rawalpindi", "Islamabad")
+    suffix_cities = set()
+    for p in points:
+        pl = p.get("place", "").strip()
+        if "," in pl:
+            suffix_cities.add(pl.split(",")[-1].strip().lower())
 
     for i, p in enumerate(points):
         pl = p.get("place", "").strip()
@@ -340,40 +429,42 @@ def auto_detect_pins(points, max_pins=8):
         low = pl.lower()
         if any(k in low for k in ROAD_KEYWORDS):
             continue
+        # Skip generic whole-city fallback if we have specific areas inside that city
+        if "," not in pl and low in suffix_cities:
+            continue
         place_coords[pl].append((p["lat"], p["lon"]))
         if pl not in first_seen:
             first_seen[pl] = i
         if i > 0 and points[i - 1].get("place", "").strip() == pl:
             dt_min = max(0.0, (p["ts"] - points[i - 1]["ts"]) / 60.0)
-            # Cap single gap contribution at 180 min so multi-day GPS gaps don't skew score
             place_dwell_min[pl] += min(dt_min, 180.0)
 
     if not place_coords:
         return {}
 
     origin_lat, origin_lon = points[0]["lat"], points[0]["lon"]
-    origin_place = points[0].get("place", "").strip()
     scored = []
     for pl, coords in place_coords.items():
-        if pl == origin_place or len(coords) < 3:
+        if len(coords) < 3:
             continue
         avg_lat = float(np.mean([c[0] for c in coords]))
         avg_lon = float(np.mean([c[1] for c in coords]))
         dist_from_origin = haversine_km(origin_lat, origin_lon, avg_lat, avg_lon)
-        if dist_from_origin < 3.5:
+        if dist_from_origin < 2.2:
             continue
-        dwell_score = min(place_dwell_min[pl], 360.0) * 0.85
-        dist_score = min(dist_from_origin, 250.0) * 0.75
-        score = dwell_score + dist_score + min(len(coords), 25) * 1.2
+        dwell_score = min(place_dwell_min[pl], 300.0) * 0.9
+        dist_score = min(dist_from_origin, 260.0) * 0.55
+        freq_score = min(len(coords), 35) * 2.0
+        score = dwell_score + dist_score + freq_score
         scored.append((score, pl, avg_lat, avg_lon, first_seen[pl]))
 
     scored.sort(reverse=True)
     pins = {}
     selected_coords = []
     for _, pl, lat, lon, hit_idx in scored:
-        if any(haversine_km(lat, lon, clat, clon) < 9.0 for clat, clon in selected_coords):
+        if any(haversine_km(lat, lon, clat, clon) < 2.8 for clat, clon in selected_coords):
             continue
-        short_label = pl.split(",")[0].strip()
+        short_label = simplify_place_for_ticker(pl).split(",")[0].strip()
         pins[pl] = {"label": short_label, "lat": lat, "lon": lon, "hit_idx": hit_idx}
         selected_coords.append((lat, lon))
         if len(pins) >= max_pins:
@@ -383,9 +474,9 @@ def auto_detect_pins(points, max_pins=8):
 
 def compute_adaptive_weights(points, pin_hit_indices):
     """
-    Build pacing weights so:
-    - Within cities (short hops, lots of turns): normal, readable speed.
-    - City-to-city straight highways (long stretches, few turns): exponentially picks up speed.
+    Smooth, natural pacing:
+    - In cities & on sharp turns: deliberately slower so every corner & neighborhood is easy to follow.
+    - On long, straight city-to-city highways: speed builds GRADUALLY (smoothed multiplier) up to ~3.2x faster.
     """
     n = len(points)
     seg_dists = [0.0] * n
@@ -404,28 +495,39 @@ def compute_adaptive_weights(points, pin_hit_indices):
     for i in range(2, n):
         turns[i] = turn_angle_deg(bearings[i - 1], bearings[i])
 
+    # Compute raw speed factor per point, then smooth widely so acceleration/deceleration is gradual
+    raw_speed = [1.0] * n
+    for i in range(1, n):
+        lo, hi = max(1, i - 5), min(n, i + 6)
+        local_span_km = sum(seg_dists[lo:hi])
+        avg_turn = sum(turns[lo:hi]) / max(hi - lo, 1)
+        sharp_turn = turns[i]
+
+        # Slow down noticeably on sharp turns & dense city streets
+        turn_brake = 1.0 + 1.35 * min(1.0, sharp_turn / 50.0) + 0.65 * min(1.0, avg_turn / 35.0)
+
+        # Highway acceleration only when road is genuinely straight & long-distance
+        straightness = max(0.0, 1.0 - (avg_turn / 22.0))
+        stretch_factor = min(1.0, max(0.0, (local_span_km - 8.0) / 22.0))
+        highway_boost = 1.0 + 2.4 * ((straightness * stretch_factor) ** 1.75)
+
+        raw_speed[i] = highway_boost / turn_brake
+
+    # Wide moving average so speed increases and decreases gradually (no sudden lurches)
+    k = 10
+    padded = [raw_speed[0]] * k + raw_speed + [raw_speed[-1]] * k
+    smooth_speed = [sum(padded[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(n)]
+
     cum_km = [0.0]
     weights = [0.0]
     for i in range(1, n):
         d = seg_dists[i]
         cum_km.append(cum_km[-1] + d)
 
-        # Evaluate local road character in a +/-4 segment window
-        lo, hi = max(1, i - 4), min(n, i + 5)
-        local_span_km = sum(seg_dists[lo:hi])
-        avg_turn = sum(turns[lo:hi]) / max(hi - lo, 1)
-
-        # Straightness: 1.0 when completely straight, 0.0 when avg turn >= 28 deg
-        straightness = max(0.0, 1.0 - (avg_turn / 28.0))
-        # Long-stretch factor: kicks in smoothly once local window exceeds ~7 km
-        stretch_factor = min(1.0, max(0.0, (local_span_km - 6.0) / 18.0))
-
-        # Exponential speedup on long, low-turn highway stretches (up to ~3.6x faster)
-        highway_speedup = 1.0 + 2.6 * ((straightness * stretch_factor) ** 1.65)
-
-        base_w = (d ** 0.72) + 0.045
-        seg_w = base_w / highway_speedup
-        beat_bonus = 3.2 if i in pin_hit_indices else 0.0
+        # Higher city floor (0.14) + gentler distance exponent (0.62) keeps city routes calm and readable
+        base_w = (d ** 0.62) + 0.14
+        seg_w = base_w / max(0.35, smooth_speed[i])
+        beat_bonus = 2.6 if i in pin_hit_indices else 0.0
         weights.append(weights[-1] + seg_w + beat_bonus)
 
     return seg_dists, cum_km, weights
@@ -437,15 +539,15 @@ def ask_render_preferences(default_year):
     print("-" * 60)
 
     # 1. Speed
-    print("1. Video Speed / Pace (auto-accelerates on long straight highways):")
-    print("   [1] Recommended  (~75s full  - balanced, smooth cinematic pace)")
-    print("   [2] Slow         (~100s full - relaxed, easy to read every road)")
-    print("   [3] Medium       (~60s full  - classic Instagram Reel length)")
-    print("   [4] Fast         (~45s full  - energetic, quick highlights)")
+    print("1. Video Speed / Pace (calm in cities & sharp turns, gradual speedup on highways):")
+    print("   [1] Recommended  (~85s full  - smooth, easy to follow)")
+    print("   [2] Slow         (~115s full - very relaxed, scenic detail)")
+    print("   [3] Medium       (~65s full  - classic Reel length)")
+    print("   [4] Fast         (~48s full  - energetic highlights)")
     sp = input("   Choose [1-4] (default 1): ").strip()
-    speed_map = {"1": 68, "2": 92, "3": 53, "4": 39}
+    speed_map = {"1": 76, "2": 105, "3": 56, "4": 40}
     speed_names = {"1": "Recommended", "2": "Slow", "3": "Medium", "4": "Fast"}
-    full_main_sec = speed_map.get(sp, 68)
+    full_main_sec = speed_map.get(sp, 76)
     speed_label = speed_names.get(sp, "Recommended")
 
     # 2. Camera Zoom Level
@@ -454,9 +556,9 @@ def ask_render_preferences(default_year):
     print("   [2] Balanced          (Standard city & highway framing)")
     print("   [3] Wide              (Broader regional map view)")
     zm = input("   Choose [1-3] (default 1): ").strip()
-    zoom_map = {"1": 1.05, "2": 0.0, "3": -0.75}
+    zoom_map = {"1": 1.15, "2": 0.0, "3": -0.75}
     zoom_names = {"1": "Close", "2": "Balanced", "3": "Wide"}
-    zoom_offset = zoom_map.get(zm, 1.05)
+    zoom_offset = zoom_map.get(zm, 1.15)
     zoom_label = zoom_names.get(zm, "Close")
 
     # 3. Render Mode
@@ -480,16 +582,16 @@ def ask_render_preferences(default_year):
         outro_sec = 7.0
         out_path = os.path.join(BASE_DIR, f"{default_year}_travel.mp4")
 
-    # 5. Tagline
-    default_tag = f"My {default_year} in Motion"
-    tagline = input(f"\n5. Opening tagline (default '{default_tag}'): ").strip() or default_tag
+    # 5. Tagline (no duplicate year!)
+    default_tag = "A Year in Motion"
+    tagline = input(f"\n5. Opening subtitle (default '{default_tag}'): ").strip() or default_tag
 
     # 6. Map labels
     lbl_in = input("\n6. Show city & landmark labels on map? [Y/n] (default Y): ").strip().lower()
     show_labels = lbl_in != "n"
 
     # 7. Subtle sound effects
-    sfx_in = input("\n7. Add subtle sound effects (destination pings & intro whoosh)? [Y/n] (default Y): ").strip().lower()
+    sfx_in = input("\n7. Add subtle sound effects (synced destination chimes & air whoosh)? [Y/n] (default Y): ").strip().lower()
     use_sfx = sfx_in != "n"
 
     # 8. Background music
@@ -515,7 +617,7 @@ def ask_render_preferences(default_year):
     print(f"  Output   : {os.path.basename(out_path)}")
     print(f"  Speed    : {speed_label} | Zoom: {zoom_label} | Duration: ~{total_dur}s {'(Test)' if test_mode else '(Full)'}")
     print(f"  Intro    : {'Cinematic Fade-In' if use_intro_outro else 'None'} | Quality: 1080x1920 @ 30 fps")
-    print(f"  Tagline  : {tagline}")
+    print(f"  Subtitle : {tagline}")
     print(f"  Labels   : {'On' if show_labels else 'Off'} | SFX: {'On' if use_sfx else 'Off'} | Music: {os.path.basename(music_file) if music_file else 'None'}")
     print("-" * 60)
 
@@ -592,7 +694,6 @@ def fetch_composite_tile(z, x, y, session, show_labels):
 
 
 def render_map_bg(center_lat, center_lon, zoom_float, width, height, session, show_labels):
-    # EOX native max zoom is 14; zoom_float up to 14.8 scales smoothly from z=14 tiles
     z = max(3, min(14, int(round(zoom_float))))
     scale = 2.0 ** (zoom_float - z)
     cx, cy = latlon_to_world(center_lat, center_lon, z)
@@ -654,6 +755,10 @@ def draw_centered_shadow_text(base_img, y, text, font, fill=(255, 255, 255, 255)
     draw = ImageDraw.Draw(out)
     draw.text((x, y), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0, int(shadow_alpha * 0.55)))
     return out
+
+
+def boxes_overlap(b1, b2, pad=8):
+    return not (b1[2] + pad < b2[0] or b1[0] - pad > b2[2] or b1[3] + pad < b2[1] or b1[1] - pad > b2[3])
 
 
 def find_ffmpeg():
@@ -722,92 +827,85 @@ def find_best_window(points, weights, cum_km, pins, full_main_frames, clip_frame
     return best_start_w, best_start_idx
 
 
-def render_intro_frame(f, intro_frames, W, H, S, year, tagline, first_map_rgb, font_year, font_title):
-    """Cinematic pure-black intro: fades in year + tagline + expanding glow bar, then reveals map."""
-    t = f / max(intro_frames - 1, 1)
-    bg = Image.new("RGBA", (W, H), (6, 8, 13, 255))
+def precompute_exact_pin_arrival_times(points, weights, pins, start_w, start_idx, intro_frames, main_frames, full_main_frames, fps):
+    """Simulate the exact frame loop to get frame-accurate arrival timestamps for SFX sync."""
+    total_w = max(weights[-1], 1e-6)
+    idx = start_idx
+    arrived = {}
+    for f in range(main_frames):
+        target_w = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
+        while idx < len(points) - 2 and weights[idx + 1] < target_w:
+            idx += 1
+        for pl_key, info in pins.items():
+            if pl_key not in arrived and idx >= info["hit_idx"]:
+                # Only trigger chime if this pin is genuinely arrived at during the clip (not already passed at frame 0)
+                if f > 2:
+                    arrived[pl_key] = (intro_frames + f) / fps
+                else:
+                    arrived[pl_key] = None
 
-    # Crossfade map in during last 32% of intro
-    if t > 0.68:
-        map_a = (t - 0.68) / 0.32
-        ease = map_a * map_a * (3 - 2 * map_a)
-        bg = Image.blend(bg.convert("RGB"), first_map_rgb, ease).convert("RGBA")
-
-    # Text fade in (0..0.28), hold (0.28..0.72), fade out (0.72..1.0)
-    if t < 0.28:
-        ta = t / 0.28
-    elif t < 0.72:
-        ta = 1.0
-    else:
-        ta = max(0.0, 1.0 - (t - 0.72) / 0.28)
-
-    alpha = int(255 * ta)
-    if alpha > 2:
-        bg = draw_centered_shadow_text(bg, int(H * 0.41), str(year), font_year, fill=(110, 215, 255, alpha), shadow_alpha=int(alpha * 0.8), stroke=2)
-        bg = draw_centered_shadow_text(bg, int(H * 0.475), tagline.upper(), font_title, fill=(255, 255, 255, alpha), shadow_alpha=int(alpha * 0.85), stroke=2)
-
-        # Expanding glowing accent line below title
-        line_frac = min(1.0, t / 0.45)
-        ease_line = 1 - (1 - line_frac) ** 3
-        half_len = int(190 * S * ease_line)
-        ly = int(H * 0.535)
-        bar_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        bdraw = ImageDraw.Draw(bar_layer)
-        bdraw.line([(W // 2 - half_len, ly), (W // 2 + half_len, ly)], fill=(0, 225, 255, int(alpha * 0.85)), width=max(2, int(4 * S)))
-        bg = Image.alpha_composite(bg, bar_layer.filter(ImageFilter.GaussianBlur(max(1, int(3 * S)))))
-        ImageDraw.Draw(bg).line([(W // 2 - half_len, ly), (W // 2 + half_len, ly)], fill=(230, 250, 255, alpha), width=max(1, int(2 * S)))
-
-    return bg.convert("RGB")
+    # Space chimes by at least 1.8s so back-to-back pins never sound cluttered
+    times = sorted(t for t in arrived.values() if t is not None)
+    spaced = []
+    for t in times:
+        if not spaced or (t - spaced[-1]) >= 1.8:
+            spaced.append(t)
+    return spaced
 
 
 def synthesize_sfx_wav(wav_path, total_sec, intro_sec, outro_start_sec, ping_times):
-    """Generate a subtle, warm procedural SFX track (soft intro/outro air whoosh + destination chimes)."""
+    """
+    Subtle, warm, cinematic SFX:
+    - Soft low-pass air swell on intro reveal & outro zoom-out.
+    - Warm, muted marimba/kalimba-style wooden chime synced exactly to destination ripple arrivals.
+    """
     sr = 44100
     n_samples = int(math.ceil(total_sec * sr))
     buf = np.zeros(n_samples, dtype=np.float32)
 
-    # Helper to add a soft filtered noise whoosh
-    def add_whoosh(center_sec, dur_sec, amp=0.085):
+    def add_soft_swell(center_sec, dur_sec, amp=0.055):
         n = int(dur_sec * sr)
         start = int((center_sec - dur_sec * 0.5) * sr)
-        if n <= 10 or start >= n_samples or start + n <= 0:
+        if n <= 20 or start >= n_samples or start + n <= 0:
             return
-        rng = np.random.default_rng(42)
+        rng = np.random.default_rng(108)
         noise = rng.standard_normal(n).astype(np.float32)
-        # Simple 2-pass moving-average low-pass filter for warm cinematic air sound
-        k = 28
-        kernel = np.ones(k, dtype=np.float32) / k
-        smooth = np.convolve(noise, kernel, mode="same")
-        smooth = np.convolve(smooth, kernel, mode="same")
+        # 3-pass smoothing for deep, silky air swell (no harsh hiss)
+        k = 45
+        ker = np.ones(k, dtype=np.float32) / k
+        s = np.convolve(noise, ker, mode="same")
+        s = np.convolve(s, ker, mode="same")
+        s = np.convolve(s, ker, mode="same")
         t = np.linspace(0.0, 1.0, n, dtype=np.float32)
-        env = np.sin(math.pi * t) ** 2
-        sig = smooth * env * amp * 4.0
+        env = (np.sin(math.pi * t) ** 2.2)
+        sig = s * env * amp * 5.0
         s0 = max(0, start)
         e0 = min(n_samples, start + n)
         buf[s0:e0] += sig[s0 - start:e0 - start]
 
-    # Soft whoosh on intro map reveal and outro zoom-out
     if intro_sec > 0.5:
-        add_whoosh(intro_sec * 0.82, 1.1, amp=0.09)
-    add_whoosh(outro_start_sec + 0.5, 1.4, amp=0.075)
+        add_soft_swell(intro_sec * 0.85, 1.2, amp=0.055)
+    add_soft_swell(outro_start_sec + 0.45, 1.5, amp=0.045)
 
-    # Soft harmonic chime on each destination ripple arrival
-    for pt_sec in ping_times:
+    # Pentatonic warm notes (C4, D4, E4, G4, A4) cycling gently so chimes feel musical, never repetitive
+    notes = [261.63, 293.66, 329.63, 392.00, 440.00]
+    for ci, pt_sec in enumerate(ping_times):
         start = int(pt_sec * sr)
-        dur = 0.85
+        dur = 0.65
         n = int(dur * sr)
         if start < 0 or start >= n_samples:
             continue
+        freq = notes[ci % len(notes)]
         t = np.linspace(0.0, dur, n, dtype=np.float32)
-        attack = np.minimum(1.0, t / 0.018)
-        decay = np.exp(-t * 5.2)
-        # Warm C5 + G5 + subtle C6 harmonic bell
+        attack = np.minimum(1.0, t / 0.012)
+        decay_f = np.exp(-t * 7.5)
+        decay_h = np.exp(-t * 14.0)
+        # Warm marimba-like fundamental + gentle octave shimmer
         tone = (
-            0.60 * np.sin(2.0 * math.pi * 523.25 * t)
-            + 0.28 * np.sin(2.0 * math.pi * 783.99 * t)
-            + 0.12 * np.sin(2.0 * math.pi * 1046.50 * t)
+            0.78 * np.sin(2.0 * math.pi * freq * t) * decay_f
+            + 0.22 * np.sin(2.0 * math.pi * (freq * 2.0) * t) * decay_h
         )
-        sig = tone * attack * decay * 0.14
+        sig = tone * attack * 0.075
         e0 = min(n_samples, start + n)
         buf[start:e0] += sig[:e0 - start]
 
@@ -821,6 +919,47 @@ def synthesize_sfx_wav(wav_path, total_sec, intro_sec, outro_start_sec, ping_tim
         wf.writeframes(stereo.tobytes())
 
 
+def render_intro_frame(f, intro_frames, W, H, S, year, tagline, first_map_rgb, font_year, font_title, font_eyebrow):
+    """Cinematic black-screen intro with smart de-duplication if the tagline already contains the year."""
+    t = f / max(intro_frames - 1, 1)
+    bg = Image.new("RGBA", (W, H), (6, 8, 13, 255))
+
+    if t > 0.68:
+        map_a = (t - 0.68) / 0.32
+        ease = map_a * map_a * (3 - 2 * map_a)
+        bg = Image.blend(bg.convert("RGB"), first_map_rgb, ease).convert("RGBA")
+
+    if t < 0.28:
+        ta = t / 0.28
+    elif t < 0.72:
+        ta = 1.0
+    else:
+        ta = max(0.0, 1.0 - (t - 0.72) / 0.28)
+
+    alpha = int(255 * ta)
+    if alpha > 2:
+        yr_str = str(year)
+        if yr_str in tagline:
+            # Tagline already mentions the year -> show sleek eyebrow + tagline (no duplicate year!)
+            bg = draw_centered_shadow_text(bg, int(H * 0.425), "TRAVEL RECAP", font_eyebrow, fill=(110, 215, 255, alpha), shadow_alpha=int(alpha * 0.8), stroke=2)
+            bg = draw_centered_shadow_text(bg, int(H * 0.465), tagline.upper(), font_title, fill=(255, 255, 255, alpha), shadow_alpha=int(alpha * 0.85), stroke=2)
+        else:
+            bg = draw_centered_shadow_text(bg, int(H * 0.405), yr_str, font_year, fill=(110, 215, 255, alpha), shadow_alpha=int(alpha * 0.8), stroke=2)
+            bg = draw_centered_shadow_text(bg, int(H * 0.475), tagline.upper(), font_title, fill=(255, 255, 255, alpha), shadow_alpha=int(alpha * 0.85), stroke=2)
+
+        line_frac = min(1.0, t / 0.45)
+        ease_line = 1 - (1 - line_frac) ** 3
+        half_len = int(190 * S * ease_line)
+        ly = int(H * 0.535)
+        bar_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        bdraw = ImageDraw.Draw(bar_layer)
+        bdraw.line([(W // 2 - half_len, ly), (W // 2 + half_len, ly)], fill=(0, 225, 255, int(alpha * 0.85)), width=max(2, int(4 * S)))
+        bg = Image.alpha_composite(bg, bar_layer.filter(ImageFilter.GaussianBlur(max(1, int(3 * S)))))
+        ImageDraw.Draw(bg).line([(W // 2 - half_len, ly), (W // 2 + half_len, ly)], fill=(230, 250, 255, alpha), width=max(1, int(2 * S)))
+
+    return bg.convert("RGB")
+
+
 def render_video(points, year, cfg):
     W, H, FPS = cfg["width"], cfg["height"], cfg["fps"]
     S = W / 1080.0
@@ -830,13 +969,16 @@ def render_video(points, year, cfg):
     outro_frames = int(round(cfg["outro_sec"] * FPS))
     total_frames = intro_frames + main_frames + outro_frames
 
-    pins = auto_detect_pins(points, max_pins=8)
+    session = requests.Session()
+    session.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+
+    pins = auto_detect_pins(points, max_pins=14)
     pin_hit_indices = {info["hit_idx"] for info in pins.values()}
+    osm_landmarks = fetch_osm_map_landmarks(points, session) if cfg["show_labels"] else []
 
     seg_dists, cum_km, weights = compute_adaptive_weights(points, pin_hit_indices)
 
-    # Smooth zoom profile with user's zoom_offset applied
-    z_off = cfg.get("zoom_offset", 1.05)
+    z_off = cfg.get("zoom_offset", 1.15)
     raw_zooms = []
     for i in range(len(points)):
         local_km = sum(seg_dists[max(0, i - 12):min(len(points), i + 13)])
@@ -862,7 +1004,7 @@ def render_video(points, year, cfg):
     start_p = points[0]
     farthest_p = max(points, key=lambda p: haversine_km(start_p["lat"], start_p["lon"], p["lat"], p["lon"]))
     max_reach_km = haversine_km(start_p["lat"], start_p["lon"], farthest_p["lat"], farthest_p["lon"])
-    farthest_label = farthest_p["place"] or f"{int(round(max_reach_km)):,} KM AWAY"
+    farthest_label = simplify_place_for_ticker(farthest_p["place"]) or f"{int(round(max_reach_km)):,} KM AWAY"
 
     total_w = max(weights[-1], 1e-6)
     total_km = cum_km[-1]
@@ -895,40 +1037,37 @@ def render_video(points, year, cfg):
     total_sec = total_frames / FPS
     print(f"\n[Step 3/4] Rendering {total_frames:,} frames ({total_sec:.1f}s @ {W}x{H})...")
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": "TimelineVideoRenderer/5.0"})
     vignette = make_vignette(W, H)
     black_img = Image.new("RGB", (W, H), (0, 0, 0))
 
     font_km = load_font(86 * S, bold=True)
     font_date = load_font(33 * S, bold=True)
     font_month = load_font(23 * S, bold=True)
-    font_place = load_font(44 * S, bold=True)
+    font_place = load_font(42 * S, bold=True)
     font_pin = load_font(22 * S, bold=True)
+    font_osm_city = load_font(22 * S, bold=True)
+    font_osm_sub = load_font(18 * S, bold=False)
     font_tag = load_font(34 * S, bold=True)
     font_intro_yr = load_font(96 * S, bold=True)
-    font_intro_title = load_font(46 * S, bold=True)
+    font_intro_title = load_font(44 * S, bold=True)
+    font_eyebrow = load_font(28 * S, bold=True)
     font_stat_lbl = load_font(24 * S, bold=False)
     font_stat_val = load_font(42 * S, bold=True)
     font_credit = load_font(17 * S, bold=False)
 
-    # Precompute exact arrival timestamps for subtle SFX chimes
+    # Frame-exact SFX synthesis
     sfx_wav_path = None
     if cfg.get("use_sfx"):
-        ping_times = []
-        for info in pins.values():
-            pw = weights[info["hit_idx"]]
-            if pw >= start_w:
-                anim_f = ((pw - start_w) / total_w) * max(full_main_frames - 1, 1)
-                if 0 <= anim_f < main_frames:
-                    ping_times.append((intro_frames + anim_f) / FPS)
+        ping_times = precompute_exact_pin_arrival_times(
+            points, weights, pins, start_w, start_idx, intro_frames, main_frames, full_main_frames, FPS
+        )
         sfx_wav_path = os.path.join(BASE_DIR, "_temp_sfx.wav")
         synthesize_sfx_wav(
             sfx_wav_path,
             total_sec=total_sec,
             intro_sec=intro_frames / FPS,
             outro_start_sec=(intro_frames + main_frames) / FPS,
-            ping_times=sorted(ping_times),
+            ping_times=ping_times,
         )
 
     ffmpeg_exe = find_ffmpeg()
@@ -945,7 +1084,7 @@ def render_video(points, year, cfg):
             "-i", sfx_wav_path,
             "-filter_complex",
             f"[1:a]volume=0.82,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5[m];"
-            f"[2:a]volume=0.95[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
+            f"[2:a]volume=0.85[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
             "-map", "0:v", "-map", "[aout]",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "17", "-preset", "medium",
             "-c:a", "aac", "-b:a", "192k",
@@ -980,20 +1119,22 @@ def render_video(points, year, cfg):
     idx = start_idx
     trail = []
     pin_arrival_frame = {}
-    disp_place = points[start_idx]["place"]
-    prev_place = ""
-    place_fade = 1.0
-    place_fade_step = 1.0 / max(1, int(0.45 * FPS))
-    t0 = time.time()
 
-    # Pre-render starting map frame for smooth intro crossfade
+    # Debounced, non-overlapping bottom-middle place ticker state
+    disp_place = simplify_place_for_ticker(points[start_idx]["place"])
+    next_place = ""
+    place_last_change_f = -999
+    place_trans_prog = 1.0  # 0..0.45 fades out old, 0.45..1.0 fades in new (ZERO overlap!)
+    place_trans_step = 1.0 / max(1, int(0.55 * FPS))
+    min_place_hold_frames = int(1.35 * FPS)
+
+    t0 = time.time()
     first_map_rgb = render_map_bg(cam_lat, cam_lon, cam_zoom, W, H, session, cfg["show_labels"]) if intro_frames > 0 else None
 
     for g_f in range(total_frames):
-        # --- PHASE 1: CINEMATIC BLACK-SCREEN INTRO ---
         if g_f < intro_frames:
             intro_rgb = render_intro_frame(
-                g_f, intro_frames, W, H, S, year, cfg["tagline"], first_map_rgb, font_intro_yr, font_intro_title
+                g_f, intro_frames, W, H, S, year, cfg["tagline"], first_map_rgb, font_intro_yr, font_intro_title, font_eyebrow
             )
             proc.stdin.write(intro_rgb.tobytes())
             if g_f % 5 == 0 or g_f == total_frames - 1:
@@ -1002,7 +1143,6 @@ def render_video(points, year, cfg):
 
         f = g_f - intro_frames
 
-        # --- PHASE 2: ROUTE ANIMATION / PHASE 3: OUTRO ZOOM-OUT ---
         if f < main_frames:
             target_w = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
             while idx < len(points) - 2 and weights[idx + 1] < target_w:
@@ -1014,15 +1154,13 @@ def render_video(points, year, cfg):
             dot_lon = points[idx]["lon"] + t * (points[idx + 1]["lon"] - points[idx]["lon"])
             cur_km = cum_km[idx] + t * (cum_km[idx + 1] - cum_km[idx])
             cur_dt = points[idx]["dt"]
-            cur_place = points[idx]["place"]
+            cur_place = simplify_place_for_ticker(points[idx]["place"])
 
             target_zoom = smooth_zooms[idx] + t * (smooth_zooms[idx + 1] - smooth_zooms[idx])
 
-            # Camera look-ahead: gently lead the camera in the dot's travel direction
             v_lat = dot_lat - prev_dot_lat
             v_lon = dot_lon - prev_dot_lon
             prev_dot_lat, prev_dot_lon = dot_lat, dot_lon
-            # Scale lead distance smoothly and clamp so dot stays comfortably inside frame
             lead_mult = 7.5
             max_lead_deg = 0.14 * (2.0 ** (10.5 - cam_zoom))
             raw_l_lat = max(-max_lead_deg, min(max_lead_deg, v_lat * lead_mult))
@@ -1035,13 +1173,16 @@ def render_video(points, year, cfg):
             cam_zoom += (target_zoom - cam_zoom) * 0.03
             drawn_upto = idx
 
-            # Smooth place-name crossfade tracker
-            if cur_place and cur_place != disp_place:
-                prev_place = disp_place
-                disp_place = cur_place
-                place_fade = 0.0
-            if place_fade < 1.0:
-                place_fade = min(1.0, place_fade + place_fade_step)
+            # Debounced place transition (only switch after holding current main area >= 1.35s)
+            if cur_place and cur_place != disp_place and place_trans_prog >= 1.0 and (f - place_last_change_f) >= min_place_hold_frames:
+                next_place = cur_place
+                place_trans_prog = 0.0
+                place_last_change_f = f
+            if place_trans_prog < 1.0:
+                place_trans_prog = min(1.0, place_trans_prog + place_trans_step)
+                if place_trans_prog >= 0.45 and next_place:
+                    disp_place = next_place
+                    next_place = ""
         else:
             ot = (f - main_frames) / max(outro_frames - 1, 1)
             ease = 1 - (1 - ot) ** 3
@@ -1051,7 +1192,6 @@ def render_video(points, year, cfg):
             dot_lat, dot_lon = points[-1]["lat"], points[-1]["lon"]
             cur_km = total_km
             cur_dt = points[-1]["dt"]
-            cur_place = ""
             drawn_upto = len(points) - 1
 
         trail.append((dot_lat, dot_lon))
@@ -1088,7 +1228,6 @@ def render_video(points, year, cfg):
             h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 130 if recent else 55), width=w_halo)
             m_draw.line([(x1, y1), (x2, y2)], fill=(*col, 245 if recent else 130), width=w_mid)
             if recent and (f >= main_frames or age < 110):
-                # Luminous bright inner core for true glowing path effect
                 hot_col = (min(255, col[0] + 120), min(255, col[1] + 120), min(255, col[2] + 120), 215)
                 hot_draw.line([(x1, y1), (x2, y2)], fill=hot_col, width=w_hot)
 
@@ -1106,18 +1245,20 @@ def render_video(points, year, cfg):
         frame = Image.alpha_composite(frame, route_mid)
         frame = Image.alpha_composite(frame, route_hot)
 
-        # Destination pins with expanding ripple circle on arrival + gentle periodic ripple
+        # --- LAYER: VISITED PINS (priority) + NEARBY OSM CITIES/LANDMARKS (collision-checked) ---
+        placed_boxes = []
         pin_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         pdraw = ImageDraw.Draw(pin_layer)
+
+        # 1. Visited destination pins with ripples (drawn first so they always win label space)
         for pl_key, info in pins.items():
             if drawn_upto >= info["hit_idx"]:
                 if pl_key not in pin_arrival_frame:
                     pin_arrival_frame[pl_key] = f
                 px, py = to_px(info["lat"], info["lon"])
-                if 30 * S < px < W - 30 * S and 240 * S < py < H - 240 * S:
+                if 35 * S < px < W - 35 * S and 255 * S < py < H - 255 * S:
                     elapsed_f = f - pin_arrival_frame[pl_key]
 
-                    # 1. Primary expanding ripple burst right when arriving at destination (1.5s)
                     burst_len = int(1.5 * FPS)
                     if elapsed_f < burst_len:
                         prog = elapsed_f / burst_len
@@ -1126,17 +1267,43 @@ def render_video(points, year, cfg):
                         ra = int(235 * (1 - prog) ** 1.4)
                         pdraw.ellipse((px - rr, py - rr, px + rr, py + rr), outline=(255, 232, 130, ra), width=max(2, int(3 * S)))
 
-                    # 2. Gentle repeating ripple wave every 3.5s so visited pins stay alive
-                    cycle_len = int(3.5 * FPS)
+                    cycle_len = int(3.6 * FPS)
                     c_prog = (elapsed_f % cycle_len) / int(1.6 * FPS)
                     if c_prog < 1.0:
                         rr2 = (8 + 44 * (1 - (1 - c_prog) ** 2)) * S
-                        ra2 = int(155 * (1 - c_prog) ** 1.5)
+                        ra2 = int(150 * (1 - c_prog) ** 1.5)
                         pdraw.ellipse((px - rr2, py - rr2, px + rr2, py + rr2), outline=(255, 255, 255, ra2), width=max(1, int(2 * S)))
 
-                    # Pin core + label
                     pdraw.ellipse((px - 6 * S, py - 6 * S, px + 6 * S, py + 6 * S), fill=(255, 224, 102, 250), outline=(255, 255, 255, 230), width=max(1, int(2 * S)))
-                    pdraw.text((px + 13 * S, py - 12 * S), info["label"], font=font_pin, fill=(255, 255, 255, 240), stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 185))
+
+                    tx, ty = px + 13 * S, py - 12 * S
+                    tb = pdraw.textbbox((tx, ty), info["label"], font=font_pin)
+                    if not any(boxes_overlap(tb, b, pad=int(10 * S)) for b in placed_boxes):
+                        pdraw.text((tx, ty), info["label"], font=font_pin, fill=(255, 255, 255, 245), stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 195))
+                        placed_boxes.append(tb)
+
+        # 2. Nearby major cities / towns / suburbs from OpenStreetMap (even if not visited)
+        if osm_landmarks:
+            for lm in osm_landmarks:
+                tier = lm["tier"]
+                if tier == 2 and cam_zoom < 8.5:
+                    continue
+                if tier == 3 and cam_zoom < 11.4:
+                    continue
+                px, py = to_px(lm["lat"], lm["lon"])
+                if not (40 * S < px < W - 120 * S and 260 * S < py < H - 260 * S):
+                    continue
+                fnt = font_osm_city if tier == 1 else font_osm_sub
+                lbl = lm["name"].upper() if tier == 1 else lm["name"]
+                tb = pdraw.textbbox((px, py), lbl, font=fnt)
+                if any(boxes_overlap(tb, b, pad=int(14 * S)) for b in placed_boxes):
+                    continue
+                col = (210, 225, 240, 185) if tier == 1 else (185, 200, 215, 145)
+                pdraw.text((px, py), lbl, font=fnt, fill=col, stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 150))
+                placed_boxes.append(tb)
+                if len(placed_boxes) >= 22:
+                    break
+
         frame = Image.alpha_composite(frame, pin_layer)
 
         # Comet-tail glowing dot
@@ -1175,24 +1342,26 @@ def render_video(points, year, cfg):
             if is_cur:
                 mdraw.rounded_rectangle((mx - tw // 2, my + int(28 * S), mx + tw // 2, my + int(32 * S)), radius=2, fill=col)
 
-        # Opening tagline below month strip (only if black-screen intro was turned off)
+        # Opening subtitle below month strip (only if black-screen intro was turned off)
         if not cfg.get("use_intro_outro") and f < int(3.8 * FPS):
             alpha = int(255 * min(1.0, (3.8 * FPS - f) / (0.9 * FPS)))
             frame = draw_centered_shadow_text(frame, int(272 * S), cfg["tagline"].upper(), font_tag, fill=(225, 240, 255, alpha), shadow_alpha=int(alpha * 0.85), stroke=max(1, int(2 * S)))
 
-        # Bottom-Middle Live Location (smooth crossfade) OR Outro Stats
+        # Bottom-Middle Live Location (clean fade-out -> fade-in, ZERO overlap) OR Outro Stats
         if f < main_frames:
-            ease_p = place_fade * place_fade * (3 - 2 * place_fade)
-            if prev_place and ease_p < 0.98:
-                old_a = int(255 * (1.0 - ease_p))
-                if old_a > 5:
-                    y_old = H - int((205 + 14 * ease_p) * S)
-                    frame = draw_centered_shadow_text(frame, y_old, prev_place.upper(), font_place, fill=(255, 255, 255, old_a), shadow_alpha=int(old_a * 0.85), stroke=max(1, int(2 * S)))
             if disp_place:
-                new_a = int(255 * ease_p)
-                if new_a > 5:
-                    y_new = H - int((191 + 14 * ease_p) * S)
-                    frame = draw_centered_shadow_text(frame, y_new, disp_place.upper(), font_place, fill=(255, 255, 255, new_a), shadow_alpha=int(new_a * 0.85), stroke=max(1, int(2 * S)))
+                if place_trans_prog < 0.45:
+                    a_p = int(255 * (1.0 - place_trans_prog / 0.45))
+                    y_p = H - int((205 + 10 * (place_trans_prog / 0.45)) * S)
+                elif place_trans_prog < 1.0:
+                    p_in = (place_trans_prog - 0.45) / 0.55
+                    a_p = int(255 * (p_in * p_in * (3 - 2 * p_in)))
+                    y_p = H - int((195 + 10 * p_in) * S)
+                else:
+                    a_p = 255
+                    y_p = H - int(205 * S)
+                if a_p > 6:
+                    frame = draw_centered_shadow_text(frame, y_p, disp_place.upper(), font_place, fill=(255, 255, 255, a_p), shadow_alpha=int(a_p * 0.85), stroke=max(1, int(2 * S)))
         else:
             fade_in = min(1.0, (f - main_frames) / max(1.1 * FPS, 1))
             a = int(255 * fade_in)
@@ -1205,7 +1374,6 @@ def render_video(points, year, cfg):
 
         out_rgb = frame.convert("RGB")
 
-        # Smooth fade-to-black at end of outro
         if cfg.get("use_intro_outro") and f >= main_frames:
             fade_frames = int(1.2 * FPS)
             rem = (main_frames + outro_frames - 1) - f
