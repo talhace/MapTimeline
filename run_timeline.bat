@@ -53,13 +53,13 @@ if %ERRORLEVEL% NEQ 0 (
     echo.
 )
 
-:: 3. Make sure at least one .json file is in the folder
+:: 3. Make sure at least one .json file is in the folder or data\ subfolder
 :CHECK_JSON
-if not exist "*.json" (
+if not exist "*.json" if not exist "data\*.json" (
     echo [ACTION NEEDED] No Google Maps Timeline .json file found in this folder yet.
     echo.
-    echo   1. Copy your exported Timeline .json file into this folder:
-    echo      "%~dp0"
+    echo   1. Copy your exported Timeline .json file into:
+    echo      "%~dp0data\"  ^(or "%~dp0"^)
     echo   2. Come back here and press any key to continue...
     echo.
     pause
@@ -109,6 +109,6 @@ echo ============================================================
 if %ERRORLEVEL% NEQ 0 (
     echo Script exited with an error ^(code %ERRORLEVEL%^).
 ) else (
-    echo All done! Your video is saved in this folder.
+    echo All done! Your video is saved in the outputs\ folder.
 )
 pause

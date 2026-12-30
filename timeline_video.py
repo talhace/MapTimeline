@@ -18,6 +18,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 # ================= PATHS & CONSTANTS =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
 TILE_CACHE_DIR = os.path.join(BASE_DIR, "tile_cache")
 
 EOX_TILE_URL = (
@@ -57,6 +59,7 @@ MONTH_COLORS = [
 ]
 
 ROAD_KEYWORDS = ("motorway", "highway", "road", "expressway", "punjab", "pakistan", "(m-2)")
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
 # =====================================================
 
 
@@ -136,23 +139,66 @@ def simplify_place_for_ticker(place_str):
     return s
 
 
+def build_flight_arc(p1, p2):
+    """Generate a smooth slightly-curved flight arc between two coordinates."""
+    d_km = haversine_km(p1["lat"], p1["lon"], p2["lat"], p2["lon"])
+    n_steps = max(24, min(64, int(d_km / 18)))
+    lat1, lon1 = p1["lat"], p1["lon"]
+    lat2, lon2 = p2["lat"], p2["lon"]
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    cos_mid = max(0.25, math.cos(math.radians((lat1 + lat2) * 0.5)))
+    dx = dlon * cos_mid
+    dy = dlat
+    chord = math.hypot(dx, dy)
+    if chord < 1e-6:
+        return []
+    # Perpendicular normal; bias northward/upward so arcs bow gracefully on the map
+    nx, ny = -dy / chord, dx / chord
+    if ny < 0:
+        nx, ny = -nx, -ny
+    arc_h = chord * 0.13
+    ctrl_lat = (lat1 + lat2) * 0.5 + ny * arc_h
+    ctrl_lon = (lon1 + lon2) * 0.5 + (nx * arc_h) / cos_mid
+
+    arc_pts = []
+    for k in range(1, n_steps):
+        t = k / n_steps
+        omt = 1.0 - t
+        lat = omt * omt * lat1 + 2.0 * omt * t * ctrl_lat + t * t * lat2
+        lon = omt * omt * lon1 + 2.0 * omt * t * ctrl_lon + t * t * lon2
+        ts = p1["ts"] + t * (p2["ts"] - p1["ts"])
+        dt = datetime.fromtimestamp(ts, tz=p1["dt"].tzinfo)
+        arc_pts.append({
+            "ts": ts,
+            "dt": dt,
+            "lat": lat,
+            "lon": lon,
+            "place": p1.get("place", "") if t < 0.5 else p2.get("place", ""),
+            "mode": "flight",
+        })
+    return arc_pts
+
+
 def find_json_files():
     files = sorted(glob.glob(os.path.join(BASE_DIR, "*.json")))
+    if os.path.isdir(DATA_DIR):
+        files.extend(sorted(glob.glob(os.path.join(DATA_DIR, "*.json"))))
     if not files:
-        raise FileNotFoundError(f"No .json files found in '{BASE_DIR}'")
+        raise FileNotFoundError(f"No .json files found in '{BASE_DIR}' or '{DATA_DIR}'")
     return files
 
 
 def select_json_files(json_files):
     if len(json_files) == 1:
-        print(f"Found 1 JSON file: {os.path.basename(json_files[0])}")
+        print(f"Found 1 JSON file: {os.path.relpath(json_files[0], BASE_DIR)}")
         return json_files, False
 
-    print(f"Found {len(json_files)} JSON files in this folder:")
+    print(f"Found {len(json_files)} JSON files:")
     print("   [0] Merge ALL JSON files into one timeline (Recommended)")
     for i, jf in enumerate(json_files, start=1):
         size_kb = os.path.getsize(jf) / 1024.0
-        print(f"   [{i}] {os.path.basename(jf)} ({size_kb:,.1f} KB)")
+        print(f"   [{i}] {os.path.relpath(jf, BASE_DIR)} ({size_kb:,.1f} KB)")
 
     while True:
         ch = input(f"   Choose [0-{len(json_files)}] (default 0): ").strip()
@@ -166,6 +212,7 @@ def select_json_files(json_files):
 def load_timeline_points(selected_files):
     print("\n[Step 1/4] Loading timeline JSON...")
     all_pts = []
+    flight_windows = []
     year_detected = None
 
     for path in selected_files:
@@ -185,9 +232,63 @@ def load_timeline_points(selected_files):
                         "lat": float(p["lat"]),
                         "lon": float(p["lon"]),
                         "place": str(p.get("place", "")).strip(),
+                        "mode": str(p.get("mode", "ground")).strip() or "ground",
+                        "is_visit": bool(p.get("is_visit", False)),
+                        "dwell_min": float(p.get("dwell_min", 0.0)),
                     })
         elif "semanticSegments" in data:
             for seg in data.get("semanticSegments", []):
+                if "visit" in seg:
+                    cand = seg["visit"].get("topCandidate", {})
+                    pt = parse_latlng(cand.get("placeLocation", {}).get("latLng"))
+                    dt_s = parse_time(seg.get("startTime"))
+                    dt_e = parse_time(seg.get("endTime"))
+                    if pt and dt_s:
+                        dwell_min = max(0.0, (dt_e.timestamp() - dt_s.timestamp()) / 60.0) if dt_e else 15.0
+                        all_pts.append({
+                            "ts": dt_s.timestamp(),
+                            "dt": dt_s,
+                            "lat": pt[0],
+                            "lon": pt[1],
+                            "place": "",
+                            "mode": "ground",
+                            "is_visit": True,
+                            "dwell_min": dwell_min,
+                        })
+                if "activity" in seg:
+                    act = seg["activity"]
+                    act_type = act.get("topCandidate", {}).get("type", "")
+                    if act_type == "FLYING":
+                        p_start = parse_latlng(act.get("start", {}).get("latLng"))
+                        p_end = parse_latlng(act.get("end", {}).get("latLng"))
+                        dt_s = parse_time(seg.get("startTime"))
+                        dt_e = parse_time(seg.get("endTime"))
+                        if p_start and p_end and dt_s and dt_e:
+                            if haversine_km(p_start[0], p_start[1], p_end[0], p_end[1]) > 25.0:
+                                s_pt = {
+                                    "ts": dt_s.timestamp(),
+                                    "dt": dt_s,
+                                    "lat": p_start[0],
+                                    "lon": p_start[1],
+                                    "place": "",
+                                    "mode": "flight",
+                                    "is_visit": True,
+                                    "dwell_min": 30.0,
+                                }
+                                e_pt = {
+                                    "ts": dt_e.timestamp(),
+                                    "dt": dt_e,
+                                    "lat": p_end[0],
+                                    "lon": p_end[1],
+                                    "place": "",
+                                    "mode": "flight",
+                                    "is_visit": True,
+                                    "dwell_min": 30.0,
+                                }
+                                all_pts.append(s_pt)
+                                all_pts.extend(build_flight_arc(s_pt, e_pt))
+                                all_pts.append(e_pt)
+                                flight_windows.append((dt_s.timestamp(), dt_e.timestamp()))
                 for tp in seg.get("timelinePath", []):
                     pt = parse_latlng(tp.get("point"))
                     dt = parse_time(tp.get("time"))
@@ -198,6 +299,9 @@ def load_timeline_points(selected_files):
                             "lat": pt[0],
                             "lon": pt[1],
                             "place": "",
+                            "mode": "ground",
+                            "is_visit": False,
+                            "dwell_min": 0.0,
                         })
             for sig in data.get("rawSignals", []):
                 pos = sig.get("position", {})
@@ -211,6 +315,9 @@ def load_timeline_points(selected_files):
                         "lat": pt[0],
                         "lon": pt[1],
                         "place": "",
+                        "mode": "ground",
+                        "is_visit": False,
+                        "dwell_min": 0.0,
                     })
 
     if not all_pts:
@@ -218,9 +325,21 @@ def load_timeline_points(selected_files):
 
     all_pts.sort(key=lambda x: x["ts"])
 
+    # Drop raw GPS pings that fall inside an explicit FLYING window so they don't overwrite the curved flight arc
+    if flight_windows:
+        filtered_pts = []
+        for p in all_pts:
+            if p.get("mode") != "flight" and any(s + 5.0 < p["ts"] < e - 5.0 for s, e in flight_windows):
+                continue
+            filtered_pts.append(p)
+        all_pts = filtered_pts
+
     deduped = [all_pts[0]]
     for p in all_pts[1:]:
         prev = deduped[-1]
+        if p.get("mode") == "flight" or p.get("is_visit"):
+            deduped.append(p)
+            continue
         dist = haversine_km(prev["lat"], prev["lon"], p["lat"], p["lon"])
         dt_hr = max((p["ts"] - prev["ts"]) / 3600.0, 1e-4)
         if abs(p["ts"] - prev["ts"]) < 2.0 and dist < 0.05:
@@ -231,11 +350,23 @@ def load_timeline_points(selected_files):
             continue
         deduped.append(p)
 
-    if year_detected is None:
-        year_detected = deduped[-1]["dt"].year
+    # Curve any remaining long straight-line air/sea jumps (> 180 km at > 220 km/h) into flight arcs
+    with_flights = [deduped[0]]
+    for p in deduped[1:]:
+        prev = with_flights[-1]
+        d = haversine_km(prev["lat"], prev["lon"], p["lat"], p["lon"])
+        dt_hr = max((p["ts"] - prev["ts"]) / 3600.0, 1e-4)
+        if d > 180.0 and (d / dt_hr > 220.0 or d > 350.0) and p.get("mode") != "flight":
+            with_flights.extend(build_flight_arc(prev, p))
+            p = dict(p)
+            p["mode"] = "flight"
+        with_flights.append(p)
 
-    print(f"  Loaded {len(deduped):,} points ({deduped[0]['dt'].strftime('%b %d')} - {deduped[-1]['dt'].strftime('%b %d, %Y')}).")
-    return deduped, year_detected
+    if year_detected is None:
+        year_detected = with_flights[-1]["dt"].year
+
+    print(f"  Loaded {len(with_flights):,} points ({with_flights[0]['dt'].strftime('%b %d')} - {with_flights[-1]['dt'].strftime('%b %d, %Y')}).")
+    return with_flights, year_detected
 
 
 def fetch_osrm_road_route(p1, p2, session):
@@ -255,6 +386,8 @@ def fetch_osrm_road_route(p1, p2, session):
 def maybe_interpolate_straight_lines(points, was_merged, year):
     gaps = []
     for i in range(1, len(points)):
+        if points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
+            continue
         d = haversine_km(points[i - 1]["lat"], points[i - 1]["lon"], points[i]["lat"], points[i]["lon"])
         if d > GAP_THRESHOLD_KM:
             gaps.append((i, d))
@@ -283,7 +416,8 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
         if i in gap_set:
             done += 1
             print_progress(done, len(gaps), t0, prefix="Snapping roads ")
-            poly = fetch_osrm_road_route(prev, curr, session)
+            straight_d = haversine_km(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+            poly = fetch_osrm_road_route(prev, curr, session) if straight_d < 350.0 else None
             time.sleep(0.25)
             if poly and len(poly) > 2:
                 snapped_count += 1
@@ -302,7 +436,12 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
                         "lat": lat,
                         "lon": lon,
                         "place": prev["place"] if frac < 0.5 else curr["place"],
+                        "mode": "ground",
+                        "is_visit": False,
+                        "dwell_min": 0.0,
                     })
+            elif straight_d > 100.0:
+                routed.extend(build_flight_arc(prev, curr))
         routed.append(curr)
 
     print(f"\n  Snapped {snapped_count}/{len(gaps)} gaps to real roads -> {len(routed):,} total points.")
@@ -310,7 +449,8 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
     if was_merged or snapped_count > 0:
         save_ans = input("  Save this cleaned/road-snapped timeline as 'merged_timeline_clean.json'? [Y/n] (default Y): ").strip().lower()
         if save_ans != "n":
-            out_json = os.path.join(BASE_DIR, "merged_timeline_clean.json")
+            save_dir = DATA_DIR if os.path.isdir(DATA_DIR) else BASE_DIR
+            out_json = os.path.join(save_dir, "merged_timeline_clean.json")
             total_km = sum(
                 haversine_km(routed[i - 1]["lat"], routed[i - 1]["lon"], routed[i]["lat"], routed[i]["lon"])
                 for i in range(1, len(routed))
@@ -326,6 +466,8 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
                             "lat": round(p["lat"], 6),
                             "lon": round(p["lon"], 6),
                             "place": p["place"],
+                            **({"mode": p["mode"]} if p.get("mode") == "flight" else {}),
+                            **({"is_visit": True, "dwell_min": round(p.get("dwell_min", 0.0), 1)} if p.get("is_visit") else {}),
                         }
                         for p in routed
                     ],
@@ -349,7 +491,7 @@ def fetch_osm_map_landmarks(points, session):
     w_lon = round(min(lons) - 0.18, 2)
     e_lon = round(max(lons) + 0.18, 2)
 
-    key = hashlib.md5(f"{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v2_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
     cache_path = os.path.join(TILE_CACHE_DIR, f"osm_places_{key}.json")
 
     if os.path.exists(cache_path):
@@ -360,40 +502,51 @@ def fetch_osm_map_landmarks(points, session):
             pass
 
     print("  Fetching nearby cities & major landmarks from OpenStreetMap (cached once)...")
+    span_deg = max(n_lat - s_lat, e_lon - w_lon)
+    place_regex = "^(city|town)$" if span_deg > 5.0 else "^(city|town|suburb)$"
     query = f"""
-    [out:json][timeout:20];
+    [out:json][timeout:30];
     (
-      node["place"~"^(city|town|suburb)$"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
+      node["place"~"{place_regex}"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
       node["aeroway"="aerodrome"]["iata"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
     );
     out body;
     """
     landmarks = []
     try:
-        r = session.post(OVERPASS_URL, data={"data": query}, timeout=22)
+        r = session.post(OVERPASS_URL, data={"data": query}, timeout=32)
         if r.status_code == 200:
             els = r.json().get("elements", [])
             seen_names = set()
             for el in els:
                 tags = el.get("tags", {})
                 name = (tags.get("name:en") or tags.get("name") or "").strip()
-                if not name or len(name) > 26:
+                if not name or len(name) > 28:
                     continue
                 low = name.lower()
                 if low in seen_names:
                     continue
                 seen_names.add(low)
-                ptype = tags.get("place", "airport" if tags.get("aeroway") else "suburb")
-                # Tier: 1=city (always visible), 2=town/airport (visible z>=8.5), 3=suburb (visible z>=11.4)
+                is_airport = bool(tags.get("aeroway") == "aerodrome")
+                ptype = "airport" if is_airport else tags.get("place", "suburb")
+                # Tier: 1=city (always visible), 2=airport/town (visible z>=8.0), 3=suburb (visible z>=11.2)
                 tier = 1 if ptype == "city" else (2 if ptype in ("town", "airport") else 3)
+                try:
+                    pop = int(str(tags.get("population", "0")).replace(",", "").split(";")[0])
+                except Exception:
+                    pop = 0
+                if is_airport:
+                    pop = max(pop, 250000)
                 landmarks.append({
                     "name": name,
                     "lat": float(el["lat"]),
                     "lon": float(el["lon"]),
                     "tier": tier,
+                    "pop": pop,
+                    "is_airport": is_airport,
                 })
-            # Sort higher importance first so collision avoidance favors cities > towns > suburbs
-            landmarks.sort(key=lambda x: (x["tier"], x["name"]))
+            # Sort by tier then population descending so major cities win label space
+            landmarks.sort(key=lambda x: (x["tier"], -x["pop"], x["name"]))
             with open(cache_path, "w", encoding="utf-8") as f:
                 json.dump(landmarks, f)
             print(f"  Cached {len(landmarks)} map cities & landmarks.")
@@ -403,19 +556,134 @@ def fetch_osm_map_landmarks(points, session):
     return landmarks
 
 
-def auto_detect_pins(points, max_pins=14):
+def _extract_short_nominatim_place(addr):
+    if not addr or not isinstance(addr, dict):
+        return ""
+    airport = addr.get("aeroway")
+    sub = addr.get("suburb") or addr.get("neighbourhood") or addr.get("quarter") or addr.get("town") or addr.get("village")
+    city = addr.get("city") or addr.get("state_district") or addr.get("county") or addr.get("state")
+    if airport:
+        return f"{airport}, {city}" if city else airport
+    if sub and city and sub.lower() != city.lower():
+        return f"{sub}, {city}"
+    return city or sub or addr.get("country", "")
+
+
+def enrich_places_if_missing(points, osm_landmarks, session):
+    """
+    If the loaded JSON has few/no text place names (e.g. raw Android semanticSegments),
+    cluster top visited stops + flight endpoints, reverse-geocode via Nominatim (cached),
+    and label points using nearby geocoded stops or OSM landmarks.
+    """
+    named_count = sum(1 for p in points if p.get("place"))
+    if named_count >= max(10, int(len(points) * 0.05)):
+        return points
+
+    os.makedirs(TILE_CACHE_DIR, exist_ok=True)
+    geo_cache_path = os.path.join(TILE_CACHE_DIR, "geocode_cache.json")
+    geo_cache = {}
+    if os.path.exists(geo_cache_path):
+        try:
+            with open(geo_cache_path, "r", encoding="utf-8") as f:
+                geo_cache = json.load(f)
+        except Exception:
+            geo_cache = {}
+
+    # Collect candidate visited stops (explicit visits, flight endpoints, or dwell clusters)
+    clusters = []
+    for i, p in enumerate(points):
+        is_important = p.get("is_visit") or p.get("mode") == "flight"
+        dwell = p.get("dwell_min", 0.0)
+        if not is_important and i > 0:
+            dt_min = max(0.0, (p["ts"] - points[i - 1]["ts"]) / 60.0)
+            if dt_min >= 12.0 and haversine_km(p["lat"], p["lon"], points[i - 1]["lat"], points[i - 1]["lon"]) < 1.0:
+                dwell = min(dt_min, 180.0)
+                is_important = True
+        if not is_important:
+            continue
+        matched = False
+        for c in clusters:
+            if haversine_km(p["lat"], p["lon"], c["lat"], c["lon"]) < 2.5:
+                c["dwell"] += max(dwell, 5.0)
+                c["hits"] += 1
+                matched = True
+                break
+        if not matched:
+            clusters.append({"lat": p["lat"], "lon": p["lon"], "dwell": max(dwell, 10.0), "hits": 1, "name": ""})
+
+    clusters.sort(key=lambda c: c["dwell"] + c["hits"] * 12.0, reverse=True)
+    top_clusters = clusters[:24]
+
+    uncached = 0
+    for c in top_clusters:
+        ckey = f"{round(c['lat'], 3)}_{round(c['lon'], 3)}"
+        if ckey in geo_cache:
+            c["name"] = geo_cache[ckey]
+            continue
+        if uncached >= 24:
+            continue
+        try:
+            r = session.get(
+                NOMINATIM_URL,
+                params={"format": "jsonv2", "lat": f"{c['lat']:.5f}", "lon": f"{c['lon']:.5f}", "zoom": 14, "accept-language": "en"},
+                timeout=8,
+            )
+            uncached += 1
+            if r.status_code == 200:
+                data = r.json()
+                name = _extract_short_nominatim_place(data.get("address", {}))
+                if not name:
+                    name = (data.get("name") or "").strip()
+                c["name"] = name
+                geo_cache[ckey] = name
+            time.sleep(1.05)
+        except Exception:
+            pass
+
+    if uncached > 0:
+        try:
+            with open(geo_cache_path, "w", encoding="utf-8") as f:
+                json.dump(geo_cache, f, indent=2)
+        except Exception:
+            pass
+
+    named_clusters = [c for c in top_clusters if c.get("name")]
+    major_osm = [lm for lm in (osm_landmarks or []) if lm.get("tier", 3) <= 2]
+
+    for p in points:
+        if p.get("place"):
+            continue
+        best_name = ""
+        best_d = 3.0
+        for c in named_clusters:
+            d = haversine_km(p["lat"], p["lon"], c["lat"], c["lon"])
+            if d < best_d:
+                best_d = d
+                best_name = c["name"]
+        if not best_name and major_osm:
+            best_d = 12.0
+            for lm in major_osm:
+                d = haversine_km(p["lat"], p["lon"], lm["lat"], lm["lon"])
+                if d < best_d:
+                    best_d = d
+                    best_name = lm["name"]
+        if best_name:
+            p["place"] = best_name
+
+    return points
+
+
+def auto_detect_pins(points, max_pins=30):
     """
     Improved destination detector:
-    - Picks ALL meaningful visited places from the JSON (not blocked by broad city fallbacks).
-    - Scores by dwell time + visit frequency + distance, and uses a small 2.5 km cluster radius
-      so nearby major spots (e.g. Bahria Town, Askari 11, Mangla Dam, Dina, Airport, Margalla Hills)
-      are all preserved. Screen-space collision avoidance prevents label overlap during rendering.
+    - Picks ALL meaningful visited places from the JSON (including single-visit stops & airports).
+    - Scores by dwell time + visit frequency + distance, and uses a 2.5 km cluster radius.
     """
     place_coords = defaultdict(list)
     place_dwell_min = defaultdict(float)
+    place_has_visit = defaultdict(bool)
     first_seen = {}
 
-    # Detect broad city names that also appear as ", <City>" suffixes (e.g. "Lahore", "Rawalpindi", "Islamabad")
     suffix_cities = set()
     for p in points:
         pl = p.get("place", "").strip()
@@ -429,10 +697,12 @@ def auto_detect_pins(points, max_pins=14):
         low = pl.lower()
         if any(k in low for k in ROAD_KEYWORDS):
             continue
-        # Skip generic whole-city fallback if we have specific areas inside that city
         if "," not in pl and low in suffix_cities:
             continue
         place_coords[pl].append((p["lat"], p["lon"]))
+        if p.get("is_visit") or p.get("mode") == "flight":
+            place_has_visit[pl] = True
+            place_dwell_min[pl] += max(p.get("dwell_min", 0.0), 15.0)
         if pl not in first_seen:
             first_seen[pl] = i
         if i > 0 and points[i - 1].get("place", "").strip() == pl:
@@ -445,24 +715,26 @@ def auto_detect_pins(points, max_pins=14):
     origin_lat, origin_lon = points[0]["lat"], points[0]["lon"]
     scored = []
     for pl, coords in place_coords.items():
-        if len(coords) < 3:
+        if len(coords) < 2 and not place_has_visit[pl]:
             continue
         avg_lat = float(np.mean([c[0] for c in coords]))
         avg_lon = float(np.mean([c[1] for c in coords]))
         dist_from_origin = haversine_km(origin_lat, origin_lon, avg_lat, avg_lon)
-        if dist_from_origin < 2.2:
+        is_airport = "airport" in pl.lower()
+        if dist_from_origin < 1.0 and not is_airport:
             continue
-        dwell_score = min(place_dwell_min[pl], 300.0) * 0.9
-        dist_score = min(dist_from_origin, 260.0) * 0.55
-        freq_score = min(len(coords), 35) * 2.0
-        score = dwell_score + dist_score + freq_score
+        dwell_score = min(place_dwell_min[pl], 360.0) * 0.9
+        dist_score = min(dist_from_origin, 400.0) * 0.45
+        freq_score = min(len(coords), 40) * 2.0
+        visit_bonus = 40.0 if place_has_visit[pl] else 0.0
+        score = dwell_score + dist_score + freq_score + visit_bonus
         scored.append((score, pl, avg_lat, avg_lon, first_seen[pl]))
 
     scored.sort(reverse=True)
     pins = {}
     selected_coords = []
     for _, pl, lat, lon, hit_idx in scored:
-        if any(haversine_km(lat, lon, clat, clon) < 2.8 for clat, clon in selected_coords):
+        if any(haversine_km(lat, lon, clat, clon) < 2.5 for clat, clon in selected_coords):
             continue
         short_label = simplify_place_for_ticker(pl).split(",")[0].strip()
         pins[pl] = {"label": short_label, "lat": lat, "lon": lon, "hit_idx": hit_idx}
@@ -472,11 +744,14 @@ def auto_detect_pins(points, max_pins=14):
     return pins
 
 
-def compute_adaptive_weights(points, pin_hit_indices):
+def compute_adaptive_weights(points, pin_hit_indices, montage_strength=1.0):
     """
-    Smooth, natural pacing:
-    - In cities & on sharp turns: deliberately slower so every corner & neighborhood is easy to follow.
-    - On long, straight city-to-city highways: speed builds GRADUALLY (smoothed multiplier) up to ~3.2x faster.
+    Smooth, natural pacing with optional Smart Reel auto-plot montage:
+    - First visits to an area, road trips, and sharp turns: calm & readable.
+    - Repeated daily commutes / dense metro-area loops (when montage_strength > 0):
+      smoothly accelerates so routes auto-plot across a steady city map (like a 1-min Reel),
+      then decelerates back to normal pace for new trips & destination pins.
+    - On flights: brisk, smooth arc traversal.
     """
     n = len(points)
     seg_dists = [0.0] * n
@@ -495,25 +770,55 @@ def compute_adaptive_weights(points, pin_hit_indices):
     for i in range(2, n):
         turns[i] = turn_angle_deg(bearings[i - 1], bearings[i])
 
-    # Compute raw speed factor per point, then smooth widely so acceleration/deceleration is gradual
+    # Track spatial cell revisits (~2.2 km local cells & ~18 km metro cells)
+    local_cell_hits = defaultdict(int)
+    metro_cell_hits = defaultdict(int)
+    near_pin = set()
+    for pi in pin_hit_indices:
+        for off in range(-4, 5):
+            if 0 <= pi + off < n:
+                near_pin.add(pi + off)
+
     raw_speed = [1.0] * n
     for i in range(1, n):
+        lat, lon = points[i]["lat"], points[i]["lon"]
+        lcell = (round(lat / 0.02), round(lon / 0.02))
+        mcell = (round(lat / 0.16), round(lon / 0.16))
+        local_cell_hits[lcell] += 1
+        metro_cell_hits[mcell] += 1
+
+        if points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
+            raw_speed[i] = 6.0
+            continue
+
         lo, hi = max(1, i - 5), min(n, i + 6)
         local_span_km = sum(seg_dists[lo:hi])
         avg_turn = sum(turns[lo:hi]) / max(hi - lo, 1)
         sharp_turn = turns[i]
 
-        # Slow down noticeably on sharp turns & dense city streets
-        turn_brake = 1.0 + 1.35 * min(1.0, sharp_turn / 50.0) + 0.65 * min(1.0, avg_turn / 35.0)
-
-        # Highway acceleration only when road is genuinely straight & long-distance
+        turn_brake = 1.0 + 1.25 * min(1.0, sharp_turn / 50.0) + 0.55 * min(1.0, avg_turn / 35.0)
         straightness = max(0.0, 1.0 - (avg_turn / 22.0))
         stretch_factor = min(1.0, max(0.0, (local_span_km - 8.0) / 22.0))
-        highway_boost = 1.0 + 2.4 * ((straightness * stretch_factor) ** 1.75)
+        highway_boost = 1.0 + 2.6 * ((straightness * stretch_factor) ** 1.7)
 
-        raw_speed[i] = highway_boost / turn_brake
+        # Smart Reel montage: fast-forward repeated daily city loops & dense metro commutes
+        montage_boost = 1.0
+        if montage_strength > 0.0 and seg_dists[i] < 15.0 and i not in near_pin:
+            lhits = local_cell_hits[lcell]
+            mhits = metro_cell_hits[mcell]
+            if lhits >= 3:
+                rep_factor = min(1.0, (lhits - 2) / 14.0)
+                montage_boost = max(montage_boost, 1.0 + montage_strength * (3.5 + 9.5 * rep_factor))
+            if mhits >= 40:
+                metro_factor = min(1.0, (mhits - 39) / 120.0)
+                montage_boost = max(montage_boost, 1.0 + montage_strength * (2.5 + 7.5 * metro_factor))
 
-    # Wide moving average so speed increases and decreases gradually (no sudden lurches)
+        if montage_boost > 1.5:
+            # During fast-forward city montage, don't let sharp-turn braking slow down the auto-plot
+            raw_speed[i] = max(highway_boost / turn_brake, montage_boost)
+        else:
+            raw_speed[i] = highway_boost / turn_brake
+
     k = 10
     padded = [raw_speed[0]] * k + raw_speed + [raw_speed[-1]] * k
     smooth_speed = [sum(padded[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(n)]
@@ -523,32 +828,60 @@ def compute_adaptive_weights(points, pin_hit_indices):
     for i in range(1, n):
         d = seg_dists[i]
         cum_km.append(cum_km[-1] + d)
-
-        # Higher city floor (0.14) + gentler distance exponent (0.62) keeps city routes calm and readable
-        base_w = (d ** 0.62) + 0.14
-        seg_w = base_w / max(0.35, smooth_speed[i])
-        beat_bonus = 2.6 if i in pin_hit_indices else 0.0
+        base_w = (d ** 0.65) + min(0.05, 0.015 + d * 0.4)
+        seg_w = base_w / max(0.38, smooth_speed[i])
+        beat_bonus = 2.0 if i in pin_hit_indices else 0.0
         weights.append(weights[-1] + seg_w + beat_bonus)
 
     return seg_dists, cum_km, weights
 
 
-def ask_render_preferences(default_year):
+def unique_output_path(path):
+    """Avoid overwriting existing videos by appending (1), (2), ... when needed."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    idx = 1
+    while True:
+        cand = f"{root} ({idx}){ext}"
+        if not os.path.exists(cand):
+            return cand
+        idx += 1
+
+
+def ask_render_preferences(default_year, prep):
     print("\n" + "-" * 60)
     print("VIDEO PREFERENCES (Press ENTER for Recommended)")
     print("-" * 60)
 
-    # 1. Speed
-    print("1. Video Speed / Pace (calm in cities & sharp turns, gradual speedup on highways):")
-    print("   [1] Recommended  (~85s full  - smooth, easy to follow)")
-    print("   [2] Slow         (~115s full - very relaxed, scenic detail)")
-    print("   [3] Medium       (~65s full  - classic Reel length)")
-    print("   [4] Fast         (~48s full  - energetic highlights)")
+    total_km = prep["cum_km"][-1]
+    w_reel = prep["weights_reel"][-1]
+    w_bal = prep["weights_balanced"][-1]
+    w_scenic = prep["weights_scenic"][-1]
+
+    # 1. Pointer Speed & Smart Reel Mode
+    presets = [
+        ("1", "Smart_Reel",  w_reel,   82.0, "auto-plots repeated city routes, calm on new trips"),
+        ("2", "Balanced",    w_bal,    55.0, "moderate montage on repeats, more city detail"),
+        ("3", "Full_Scenic", w_scenic, 46.0, "constant 1x pointer speed everywhere (no montage)"),
+    ]
+    print(f"1. Video Pace & Route Mode (Timeline: {total_km:,.0f} km total):")
+    for key, name, w_tot, rate, desc in presets:
+        est_s = max(12, int(round(w_tot / rate)))
+        print(f"   [{key}] {name.replace('_', ' '):<12} (~{fmt_eta(est_s)} - {desc})")
+    print("   [4] Custom       (enter your own target main duration in seconds)")
+
     sp = input("   Choose [1-4] (default 1): ").strip()
-    speed_map = {"1": 76, "2": 105, "3": 56, "4": 40}
-    speed_names = {"1": "Recommended", "2": "Slow", "3": "Medium", "4": "Fast"}
-    full_main_sec = speed_map.get(sp, 76)
-    speed_label = speed_names.get(sp, "Recommended")
+    if sp == "4":
+        custom_in = input("   Enter desired main duration in seconds (e.g. 60): ").strip()
+        full_main_sec = max(12, int(custom_in)) if custom_in.isdigit() else max(12, int(round(w_reel / 82.0)))
+        speed_label = f"Custom_{full_main_sec}s"
+        weight_mode = "reel"
+    else:
+        chosen = next((p for p in presets if p[0] == sp), presets[0])
+        speed_label = chosen[1]
+        full_main_sec = max(12, int(round(chosen[2] / chosen[3])))
+        weight_mode = "scenic" if chosen[0] == "3" else ("balanced" if chosen[0] == "2" else "reel")
 
     # 2. Camera Zoom Level
     print("\n2. Camera Zoom Level:")
@@ -562,25 +895,39 @@ def ask_render_preferences(default_year):
     zoom_label = zoom_names.get(zm, "Close")
 
     # 3. Render Mode
-    print("\n3. Render Mode (Always Full HD 1080x1920 @ 30 fps):")
-    print("   [1] Full Video        (Complete timeline - Recommended)")
-    print("   [2] Full Quality Test (Best 20s highlight at your exact chosen speed)")
-    mode = input("   Choose [1-2] (default 1): ").strip()
-    test_mode = (mode == "2")
+    print("\n3. Render Mode:")
+    print("   [1] Full Video        (1080x1920 @ 30 fps - Recommended)")
+    print("   [2] Full Quality Test (Best 20s highlight @ 1080x1920)")
+    print("   [3] Quick Draft Test  (12s @ 540x960, fast encode - temporary)")
+    mode = input("   Choose [1-3] (default 1): ").strip()
+    test_mode = mode in ("2", "3")
+    quick_draft = (mode == "3")
 
     # 4. Intro / Outro
     io_in = input("\n4. Add cinematic black-screen intro & fade-out outro? [Y/n] (default Y): ").strip().lower()
     use_intro_outro = io_in != "n"
-    intro_sec = 2.8 if use_intro_outro else 0.0
 
-    if test_mode:
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if quick_draft:
+        intro_sec = 1.5 if use_intro_outro else 0.0
+        render_main_sec = 8.5 if use_intro_outro else 10.0
+        outro_sec = 2.0 if use_intro_outro else 2.0
+        width, height = 540, 960
+        raw_out = os.path.join(OUTPUT_DIR, f"{default_year}_travel_draft_12s_{speed_label.lower()}.mp4")
+    elif test_mode:
+        intro_sec = 2.8 if use_intro_outro else 0.0
         render_main_sec = 14 if use_intro_outro else 16
         outro_sec = 3.2 if use_intro_outro else 4.0
-        out_path = os.path.join(BASE_DIR, f"{default_year}_travel_test_20s_{speed_label.lower()}.mp4")
+        width, height = 1080, 1920
+        raw_out = os.path.join(OUTPUT_DIR, f"{default_year}_travel_test_20s_{speed_label.lower()}.mp4")
     else:
+        intro_sec = 2.8 if use_intro_outro else 0.0
         render_main_sec = full_main_sec
         outro_sec = 7.0
-        out_path = os.path.join(BASE_DIR, f"{default_year}_travel.mp4")
+        width, height = 1080, 1920
+        raw_out = os.path.join(OUTPUT_DIR, f"{default_year}_travel.mp4")
+
+    out_path = unique_output_path(raw_out)
 
     # 5. Tagline (no duplicate year!)
     default_tag = "A Year in Motion"
@@ -616,23 +963,25 @@ def ask_render_preferences(default_year):
     print("\n" + "-" * 60)
     print(f"  Output   : {os.path.basename(out_path)}")
     print(f"  Speed    : {speed_label} | Zoom: {zoom_label} | Duration: ~{total_dur}s {'(Test)' if test_mode else '(Full)'}")
-    print(f"  Intro    : {'Cinematic Fade-In' if use_intro_outro else 'None'} | Quality: 1080x1920 @ 30 fps")
+    print(f"  Intro    : {'Cinematic Fade-In' if use_intro_outro else 'None'} | Quality: {width}x{height} @ 30 fps")
     print(f"  Subtitle : {tagline}")
     print(f"  Labels   : {'On' if show_labels else 'Off'} | SFX: {'On' if use_sfx else 'Off'} | Music: {os.path.basename(music_file) if music_file else 'None'}")
     print("-" * 60)
 
     return {
         "full_main_sec": full_main_sec,
+        "weight_mode": weight_mode,
         "intro_sec": intro_sec,
         "main_sec": render_main_sec,
         "outro_sec": outro_sec,
         "use_intro_outro": use_intro_outro,
         "zoom_offset": zoom_offset,
         "test_mode": test_mode,
+        "quick_draft": quick_draft,
         "tagline": tagline,
         "show_labels": show_labels,
-        "width": 1080,
-        "height": 1920,
+        "width": width,
+        "height": height,
         "fps": 30,
         "use_sfx": use_sfx,
         "music_file": music_file,
@@ -759,6 +1108,94 @@ def draw_centered_shadow_text(base_img, y, text, font, fill=(255, 255, 255, 255)
 
 def boxes_overlap(b1, b2, pad=8):
     return not (b1[2] + pad < b2[0] or b1[0] - pad > b2[2] or b1[3] + pad < b2[1] or b1[1] - pad > b2[3])
+
+
+def make_car_sprite(size_px):
+    """Crisp top-down car icon facing UP (0 deg = North), 4x supersampled for smooth rotation."""
+    ss = 4
+    w = max(24, int(round(size_px))) * ss
+    img = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx, cy = w / 2.0, w / 2.0
+    bw, bh = w * 0.23, w * 0.36  # half-width, half-height
+
+    # Soft outer glow shadow
+    glow = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.rounded_rectangle((cx - bw * 1.35, cy - bh * 1.2, cx + bw * 1.35, cy + bh * 1.2), radius=int(bw * 0.8), fill=(0, 225, 255, 130))
+    glow = glow.filter(ImageFilter.GaussianBlur(max(2, int(2.5 * ss))))
+    img = Image.alpha_composite(img, glow)
+    d = ImageDraw.Draw(img)
+
+    # Car body
+    d.rounded_rectangle(
+        (cx - bw, cy - bh, cx + bw, cy + bh),
+        radius=int(bw * 0.55),
+        fill=(255, 255, 255, 255),
+        outline=(18, 28, 42, 240),
+        width=max(2, int(1.6 * ss)),
+    )
+    # Windshield (front = top)
+    d.polygon([
+        (cx - bw * 0.72, cy - bh * 0.12),
+        (cx + bw * 0.72, cy - bh * 0.12),
+        (cx + bw * 0.56, cy - bh * 0.54),
+        (cx - bw * 0.56, cy - bh * 0.54),
+    ], fill=(22, 48, 76, 245))
+    # Rear window
+    d.polygon([
+        (cx - bw * 0.62, cy + bh * 0.24),
+        (cx + bw * 0.62, cy + bh * 0.24),
+        (cx + bw * 0.52, cy + bh * 0.56),
+        (cx - bw * 0.52, cy + bh * 0.56),
+    ], fill=(32, 60, 90, 235))
+    # Subtle headlights
+    hr = max(2, int(bw * 0.2))
+    d.ellipse((cx - bw * 0.72 - hr, cy - bh * 0.92 - hr, cx - bw * 0.72 + hr, cy - bh * 0.92 + hr), fill=(180, 245, 255, 255))
+    d.ellipse((cx + bw * 0.72 - hr, cy - bh * 0.92 - hr, cx + bw * 0.72 + hr, cy - bh * 0.92 + hr), fill=(180, 245, 255, 255))
+
+    return img.resize((w // ss, w // ss), Image.LANCZOS)
+
+
+def make_airplane_sprite(size_px):
+    """Crisp top-down airplane icon facing UP (0 deg = North), 4x supersampled for smooth rotation."""
+    ss = 4
+    w = max(32, int(round(size_px))) * ss
+    img = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    cx, cy = w / 2.0, w / 2.0
+    r = w * 0.40
+
+    # Fuselage + swept wings + tailplane
+    pts = [
+        (cx, cy - r * 1.02),                 # nose
+        (cx + r * 0.11, cy - r * 0.55),
+        (cx + r * 0.13, cy - r * 0.18),
+        (cx + r * 0.95, cy + r * 0.20),      # right wingtip
+        (cx + r * 0.92, cy + r * 0.34),
+        (cx + r * 0.13, cy + r * 0.16),
+        (cx + r * 0.10, cy + r * 0.68),
+        (cx + r * 0.40, cy + r * 0.90),      # right tailplane
+        (cx + r * 0.38, cy + r * 1.00),
+        (cx + r * 0.06, cy + r * 0.88),
+        (cx, cy + r * 0.96),                 # tail tip
+        (cx - r * 0.06, cy + r * 0.88),
+        (cx - r * 0.38, cy + r * 1.00),      # left tailplane
+        (cx - r * 0.40, cy + r * 0.90),
+        (cx - r * 0.10, cy + r * 0.68),
+        (cx - r * 0.13, cy + r * 0.16),
+        (cx - r * 0.92, cy + r * 0.34),
+        (cx - r * 0.95, cy + r * 0.20),      # left wingtip
+        (cx - r * 0.13, cy - r * 0.18),
+        (cx - r * 0.11, cy - r * 0.55),
+    ]
+
+    glow = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).polygon(pts, fill=(130, 235, 255, 160))
+    glow = glow.filter(ImageFilter.GaussianBlur(max(2, int(3.0 * ss))))
+    img = Image.alpha_composite(img, glow)
+
+    ImageDraw.Draw(img).polygon(pts, fill=(255, 255, 255, 255), outline=(15, 30, 48, 220))
+    return img.resize((w // ss, w // ss), Image.LANCZOS)
 
 
 def find_ffmpeg():
@@ -960,7 +1397,29 @@ def render_intro_frame(f, intro_frames, W, H, S, year, tagline, first_map_rgb, f
     return bg.convert("RGB")
 
 
-def render_video(points, year, cfg):
+def prepare_timeline_render_data(points):
+    session = requests.Session()
+    session.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+    osm_landmarks = fetch_osm_map_landmarks(points, session)
+    points = enrich_places_if_missing(points, osm_landmarks, session)
+    pins = auto_detect_pins(points, max_pins=30)
+    pin_hit_indices = {info["hit_idx"] for info in pins.values()}
+    seg_dists, cum_km, weights_reel = compute_adaptive_weights(points, pin_hit_indices, montage_strength=1.0)
+    _, _, weights_balanced = compute_adaptive_weights(points, pin_hit_indices, montage_strength=0.55)
+    _, _, weights_scenic = compute_adaptive_weights(points, pin_hit_indices, montage_strength=0.0)
+    return {
+        "points": points,
+        "osm_landmarks": osm_landmarks,
+        "pins": pins,
+        "seg_dists": seg_dists,
+        "cum_km": cum_km,
+        "weights_reel": weights_reel,
+        "weights_balanced": weights_balanced,
+        "weights_scenic": weights_scenic,
+    }
+
+
+def render_video(points, year, cfg, prep=None):
     W, H, FPS = cfg["width"], cfg["height"], cfg["fps"]
     S = W / 1080.0
     intro_frames = int(round(cfg.get("intro_sec", 0.0) * FPS))
@@ -972,11 +1431,15 @@ def render_video(points, year, cfg):
     session = requests.Session()
     session.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
 
-    pins = auto_detect_pins(points, max_pins=14)
-    pin_hit_indices = {info["hit_idx"] for info in pins.values()}
-    osm_landmarks = fetch_osm_map_landmarks(points, session) if cfg["show_labels"] else []
-
-    seg_dists, cum_km, weights = compute_adaptive_weights(points, pin_hit_indices)
+    if prep is None:
+        prep = prepare_timeline_render_data(points)
+    points = prep["points"]
+    pins = prep["pins"]
+    osm_landmarks = prep["osm_landmarks"] if cfg["show_labels"] else []
+    seg_dists = prep["seg_dists"]
+    cum_km = prep["cum_km"]
+    wm = cfg.get("weight_mode", "reel")
+    weights = prep["weights_scenic"] if wm == "scenic" else (prep["weights_balanced"] if wm == "balanced" else prep["weights_reel"])
 
     z_off = cfg.get("zoom_offset", 1.15)
     raw_zooms = []
@@ -1078,6 +1541,8 @@ def render_video(points, year, cfg):
         "-i", "-",
     ]
     fade_out = max(0.5, total_sec - 2.5)
+    v_crf = "23" if cfg.get("quick_draft") else "17"
+    v_preset = "ultrafast" if cfg.get("quick_draft") else "medium"
     if cfg["music_file"] and sfx_wav_path:
         ffmpeg_cmd += [
             "-stream_loop", "-1", "-i", cfg["music_file"],
@@ -1086,14 +1551,14 @@ def render_video(points, year, cfg):
             f"[1:a]volume=0.82,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5[m];"
             f"[2:a]volume=0.85[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
             "-map", "0:v", "-map", "[aout]",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "17", "-preset", "medium",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", cfg["out_path"],
         ]
     elif cfg["music_file"]:
         ffmpeg_cmd += [
             "-stream_loop", "-1", "-i", cfg["music_file"],
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "17", "-preset", "medium",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
             "-c:a", "aac", "-b:a", "192k",
             "-af", f"afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5",
             "-shortest", cfg["out_path"],
@@ -1101,21 +1566,28 @@ def render_video(points, year, cfg):
     elif sfx_wav_path:
         ffmpeg_cmd += [
             "-i", sfx_wav_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "17", "-preset", "medium",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", cfg["out_path"],
         ]
     else:
         ffmpeg_cmd += [
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "17", "-preset", "medium",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
             cfg["out_path"],
         ]
 
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     cam_lat, cam_lon, cam_zoom = points[start_idx]["lat"], points[start_idx]["lon"], smooth_zooms[start_idx]
-    look_lat, look_lon = 0.0, 0.0
     prev_dot_lat, prev_dot_lon = cam_lat, cam_lon
+    heading_deg = 0.0
+    if start_idx + 1 < len(points):
+        heading_deg = bearing_deg(
+            points[start_idx]["lat"], points[start_idx]["lon"],
+            points[start_idx + 1]["lat"], points[start_idx + 1]["lon"],
+        )
+    car_sprite = make_car_sprite(int(round(44 * S)))
+    plane_sprite = make_airplane_sprite(int(round(58 * S)))
     idx = start_idx
     trail = []
     pin_arrival_frame = {}
@@ -1160,17 +1632,42 @@ def render_video(points, year, cfg):
 
             v_lat = dot_lat - prev_dot_lat
             v_lon = dot_lon - prev_dot_lon
+            step_km = haversine_km(prev_dot_lat, prev_dot_lon, dot_lat, dot_lon)
             prev_dot_lat, prev_dot_lon = dot_lat, dot_lon
-            lead_mult = 7.5
-            max_lead_deg = 0.14 * (2.0 ** (10.5 - cam_zoom))
-            raw_l_lat = max(-max_lead_deg, min(max_lead_deg, v_lat * lead_mult))
-            raw_l_lon = max(-max_lead_deg, min(max_lead_deg, v_lon * lead_mult))
-            look_lat += (raw_l_lat - look_lat) * 0.08
-            look_lon += (raw_l_lon - look_lon) * 0.08
 
-            cam_lat += ((dot_lat + look_lat) - cam_lat) * 0.11
-            cam_lon += ((dot_lon + look_lon) - cam_lon) * 0.11
-            cam_zoom += (target_zoom - cam_zoom) * 0.03
+            if step_km > 0.004:
+                raw_h = bearing_deg(dot_lat - v_lat, dot_lon - v_lon, dot_lat, dot_lon)
+                diff_h = ((raw_h - heading_deg + 180.0) % 360.0) - 180.0
+                heading_deg = (heading_deg + diff_h * 0.25) % 360.0
+
+            is_flying = (points[idx].get("mode") == "flight") or (points[min(idx + 1, len(points) - 1)].get("mode") == "flight")
+
+            # Deadzone camera: keep the map rock-solid while driving inside a city,
+            # and only pan smoothly when the pointer approaches/exits the safe box or on fast stretches.
+            cx_cur, cy_cur = latlon_to_world(cam_lat, cam_lon, cam_zoom)
+            wx_dot, wy_dot = latlon_to_world(dot_lat, dot_lon, cam_zoom)
+            px_dot = wx_dot - cx_cur + W / 2.0
+            py_dot = wy_dot - cy_cur + H / 2.0
+
+            safe_l, safe_r = 0.24 * W, 0.76 * W
+            safe_t, safe_b = 0.27 * H, 0.70 * H
+            outside_safe = (px_dot < safe_l or px_dot > safe_r or py_dot < safe_t or py_dot > safe_b)
+
+            if is_flying or step_km > 0.65:
+                # Highway / flight: smoothly follow with gentle look-ahead
+                lead_mult = 5.5
+                max_lead_deg = 0.12 * (2.0 ** (10.5 - cam_zoom))
+                l_lat = max(-max_lead_deg, min(max_lead_deg, v_lat * lead_mult))
+                l_lon = max(-max_lead_deg, min(max_lead_deg, v_lon * lead_mult))
+                cam_lat += ((dot_lat + l_lat) - cam_lat) * 0.10
+                cam_lon += ((dot_lon + l_lon) - cam_lon) * 0.10
+            elif outside_safe:
+                # Exiting safe box: gently pan camera to bring pointer back into view
+                cam_lat += (dot_lat - cam_lat) * 0.085
+                cam_lon += (dot_lon - cam_lon) * 0.085
+
+            if abs(target_zoom - cam_zoom) > 0.28 or is_flying:
+                cam_zoom += (target_zoom - cam_zoom) * 0.025
             drawn_upto = idx
 
             # Debounced place transition (only switch after holding current main area >= 1.35s)
@@ -1222,14 +1719,20 @@ def render_video(points, year, cfg):
             x2, y2 = to_px(p2["lat"], p2["lon"])
             if max(x1, x2) < -60 or min(x1, x2) > W + 60 or max(y1, y2) < -60 or min(y1, y2) > H + 60:
                 continue
-            col = MONTH_COLORS[p2["dt"].month - 1]
+            seg_is_flight = (p2.get("mode") == "flight")
+            col = (140, 235, 255) if seg_is_flight else MONTH_COLORS[p2["dt"].month - 1]
             age = drawn_upto - i
             recent = (f >= main_frames) or (age < 240)
-            h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 130 if recent else 55), width=w_halo)
-            m_draw.line([(x1, y1), (x2, y2)], fill=(*col, 245 if recent else 130), width=w_mid)
-            if recent and (f >= main_frames or age < 110):
-                hot_col = (min(255, col[0] + 120), min(255, col[1] + 120), min(255, col[2] + 120), 215)
-                hot_draw.line([(x1, y1), (x2, y2)], fill=hot_col, width=w_hot)
+            if seg_is_flight:
+                h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 110 if recent else 45), width=w_halo)
+                if i % 2 == 1:
+                    m_draw.line([(x1, y1), (x2, y2)], fill=(220, 248, 255, 235 if recent else 125), width=max(2, int(4 * S)))
+            else:
+                h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 130 if recent else 55), width=w_halo)
+                m_draw.line([(x1, y1), (x2, y2)], fill=(*col, 245 if recent else 130), width=w_mid)
+                if recent and (f >= main_frames or age < 110):
+                    hot_col = (min(255, col[0] + 120), min(255, col[1] + 120), min(255, col[2] + 120), 215)
+                    hot_draw.line([(x1, y1), (x2, y2)], fill=hot_col, width=w_hot)
 
         if f < main_frames:
             sx, sy = to_px(points[drawn_upto]["lat"], points[drawn_upto]["lon"])
@@ -1276,50 +1779,84 @@ def render_video(points, year, cfg):
 
                     pdraw.ellipse((px - 6 * S, py - 6 * S, px + 6 * S, py + 6 * S), fill=(255, 224, 102, 250), outline=(255, 255, 255, 230), width=max(1, int(2 * S)))
 
-                    tx, ty = px + 13 * S, py - 12 * S
-                    tb = pdraw.textbbox((tx, ty), info["label"], font=font_pin)
-                    if not any(boxes_overlap(tb, b, pad=int(10 * S)) for b in placed_boxes):
-                        pdraw.text((tx, ty), info["label"], font=font_pin, fill=(255, 255, 255, 245), stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 195))
-                        placed_boxes.append(tb)
+                    # Try 4 anchor positions (right, left, above, below) so visited places aren't dropped
+                    tb0 = pdraw.textbbox((0, 0), info["label"], font=font_pin)
+                    tw_p, th_p = tb0[2] - tb0[0], tb0[3] - tb0[1]
+                    candidates = [
+                        (px + 13 * S, py - th_p * 0.5),
+                        (px - 13 * S - tw_p, py - th_p * 0.5),
+                        (px - tw_p * 0.5, py - 14 * S - th_p),
+                        (px - tw_p * 0.5, py + 12 * S),
+                    ]
+                    for tx, ty in candidates:
+                        if tx < 20 * S or tx + tw_p > W - 20 * S:
+                            continue
+                        tb = pdraw.textbbox((tx, ty), info["label"], font=font_pin)
+                        if not any(boxes_overlap(tb, b, pad=int(8 * S)) for b in placed_boxes):
+                            pdraw.text((tx, ty), info["label"], font=font_pin, fill=(255, 255, 255, 250), stroke_width=max(2, int(2.5 * S)), stroke_fill=(0, 0, 0, 215))
+                            placed_boxes.append(tb)
+                            break
 
-        # 2. Nearby major cities / towns / suburbs from OpenStreetMap (even if not visited)
+        # 2. Nearby major cities / towns / airports from OpenStreetMap (even if not visited)
         if osm_landmarks:
+            osm_drawn = 0
             for lm in osm_landmarks:
                 tier = lm["tier"]
-                if tier == 2 and cam_zoom < 8.5:
+                if tier == 2 and cam_zoom < 7.8:
                     continue
-                if tier == 3 and cam_zoom < 11.4:
+                if tier == 3 and cam_zoom < 11.2:
                     continue
                 px, py = to_px(lm["lat"], lm["lon"])
-                if not (40 * S < px < W - 120 * S and 260 * S < py < H - 260 * S):
+                if not (40 * S < px < W - 40 * S and 255 * S < py < H - 255 * S):
                     continue
                 fnt = font_osm_city if tier == 1 else font_osm_sub
                 lbl = lm["name"].upper() if tier == 1 else lm["name"]
-                tb = pdraw.textbbox((px, py), lbl, font=fnt)
-                if any(boxes_overlap(tb, b, pad=int(14 * S)) for b in placed_boxes):
-                    continue
-                col = (210, 225, 240, 185) if tier == 1 else (185, 200, 215, 145)
-                pdraw.text((px, py), lbl, font=fnt, fill=col, stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 150))
-                placed_boxes.append(tb)
-                if len(placed_boxes) >= 22:
-                    break
+                tb0 = pdraw.textbbox((0, 0), lbl, font=fnt)
+                tw_o, th_o = tb0[2] - tb0[0], tb0[3] - tb0[1]
+                # Center label cleanly above the city/airport dot, with below/right fallback
+                placed_lm = False
+                for ox, oy in [
+                    (px - tw_o * 0.5, py - 10 * S - th_o),
+                    (px - tw_o * 0.5, py + 8 * S),
+                    (px + 9 * S, py - th_o * 0.5),
+                ]:
+                    if ox < 20 * S or ox + tw_o > W - 20 * S:
+                        continue
+                    tb = pdraw.textbbox((ox, oy), lbl, font=fnt)
+                    if not any(boxes_overlap(tb, b, pad=int(12 * S)) for b in placed_boxes):
+                        dot_r = 3.5 * S if tier == 1 else 2.5 * S
+                        pdraw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=(215, 232, 250, 210), outline=(0, 0, 0, 160), width=1)
+                        col = (225, 238, 252, 215) if tier == 1 else (195, 210, 225, 175)
+                        pdraw.text((ox, oy), lbl, font=fnt, fill=col, stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 175))
+                        placed_boxes.append(tb)
+                        placed_lm = True
+                        break
+                if placed_lm:
+                    osm_drawn += 1
+                    if osm_drawn >= 16:
+                        break
 
         frame = Image.alpha_composite(frame, pin_layer)
 
-        # Comet-tail glowing dot
+        # Comet trail + Car / Airplane pointer symbol
         dot_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ddraw = ImageDraw.Draw(dot_layer)
         if f < main_frames and len(trail) > 1:
             for ti, (tlat, tlon) in enumerate(trail[:-1]):
                 tx, ty = to_px(tlat, tlon)
                 frac = (ti + 1) / len(trail)
-                rad = max(2, int((2 + 7 * frac) * S))
-                ddraw.ellipse((tx - rad, ty - rad, tx + rad, ty + rad), fill=(255, 255, 255, int(155 * (frac ** 2))))
-        glow_r = 26 * S
-        ddraw.ellipse((dx - glow_r, dy - glow_r, dx + glow_r, dy + glow_r), fill=(255, 255, 255, 205))
-        frame = Image.alpha_composite(frame, dot_layer.filter(ImageFilter.GaussianBlur(max(2, int(9 * S)))))
-        core_r = 9 * S
-        ImageDraw.Draw(frame).ellipse((dx - core_r, dy - core_r, dx + core_r, dy + core_r), fill=(255, 255, 255, 255))
+                rad = max(2, int((2 + 6 * frac) * S))
+                ddraw.ellipse((tx - rad, ty - rad, tx + rad, ty + rad), fill=(255, 255, 255, int(130 * (frac ** 2))))
+        frame = Image.alpha_composite(frame, dot_layer.filter(ImageFilter.GaussianBlur(max(2, int(7 * S)))))
+
+        is_flying_now = (f < main_frames) and (
+            points[idx].get("mode") == "flight" or points[min(idx + 1, len(points) - 1)].get("mode") == "flight"
+        )
+        icon_base = plane_sprite if is_flying_now else car_sprite
+        rot_icon = icon_base.rotate(-heading_deg, resample=Image.BICUBIC, expand=True)
+        ix = int(round(dx - rot_icon.width / 2.0))
+        iy = int(round(dy - rot_icon.height / 2.0))
+        frame.alpha_composite(rot_icon, (ix, iy))
 
         frame = Image.alpha_composite(frame, vignette)
 
@@ -1412,31 +1949,36 @@ if __name__ == "__main__":
     chosen_jsons, merged_flag = select_json_files(all_jsons)
     pts, yr = load_timeline_points(chosen_jsons)
     pts = maybe_interpolate_straight_lines(pts, merged_flag, yr)
+    prep = prepare_timeline_render_data(pts)
 
     while True:
-        prefs = ask_render_preferences(yr)
-        render_video(pts, yr, prefs)
+        prefs = ask_render_preferences(yr, prep)
+        render_video(prep["points"], yr, prefs, prep=prep)
 
         if not prefs.get("test_mode"):
             break
 
         print("=" * 60)
-        print("  20s TEST VIDEO COMPLETE! Open and review it now:")
+        print("  TEST VIDEO COMPLETE! Open and review it now:")
         print(f"  {prefs['out_path']}")
         print("=" * 60)
         print("What would you like to do next?")
-        print("  [1] Approved! Render the FULL video with these exact settings")
-        print("  [2] Change speed / preferences and run another 20s test")
+        print("  [1] Approved! Render the FULL HD video with these exact settings")
+        print("  [2] Change speed / preferences and run another test")
         print("  [3] Exit")
         nxt = input("  Choose [1-3] (default 1): ").strip()
 
         if nxt == "" or nxt == "1":
             prefs["test_mode"] = False
+            prefs["quick_draft"] = False
+            prefs["width"] = 1080
+            prefs["height"] = 1920
+            prefs["intro_sec"] = 2.8 if prefs.get("use_intro_outro") else 0.0
             prefs["main_sec"] = prefs["full_main_sec"]
             prefs["outro_sec"] = 7.0
-            prefs["out_path"] = os.path.join(BASE_DIR, f"{yr}_travel.mp4")
+            prefs["out_path"] = unique_output_path(os.path.join(OUTPUT_DIR, f"{yr}_travel.mp4"))
             print("\nStarting FULL video render with your approved settings...")
-            render_video(pts, yr, prefs)
+            render_video(prep["points"], yr, prefs, prep=prep)
             break
         elif nxt == "2":
             continue
