@@ -63,6 +63,81 @@ MONTH_COLORS = [
 
 ROAD_KEYWORDS = ("motorway", "highway", "road", "expressway", "punjab", "pakistan", "(m-2)")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
+
+NON_COMMERCIAL_AIRPORT_WORDS = (
+    "air base", "airbase", "air force", "naval", "army", "military", "heliport",
+    "helipad", "airstrip", "oilfield", "dam", "flying club", "gliding", "aeroclub",
+    "bhagatanwala", "tarbela", "chilas", "gujrat", "qarn alam", "fahud", "marmul",
+    "mukhaizna", "rawalakot", "muzaffarabad", "adampur", "pathankot", "jask", "sirri",
+    "abu musa", "delma", "masirah", "mussanah", "kohat", "mushaf", "sargodha", "risalpur",
+)
+
+# Public scheduled passenger IATA airports (supplement alongside filtered OpenStreetMap data)
+COMMERCIAL_AIRPORTS = [
+    # South Asia & Central Asia
+    (33.560, 72.830, "Islamabad Airport"), (31.521, 74.404, "Lahore Airport"),
+    (24.906, 67.161, "Karachi Airport"), (33.994, 71.515, "Peshawar Airport"),
+    (32.535, 74.364, "Sialkot Airport"), (30.203, 71.419, "Multan Airport"),
+    (30.248, 66.938, "Quetta Airport"), (31.365, 72.995, "Faisalabad Airport"),
+    (35.335, 75.536, "Skardu Airport"), (35.919, 74.336, "Gilgit Airport"),
+    (35.886, 71.801, "Chitral Airport"), (25.233, 62.329, "Gwadar Airport"),
+    (25.982, 63.030, "Turbat Airport"), (27.721, 68.792, "Sukkur Airport"),
+    (29.348, 71.718, "Bahawalpur Airport"), (28.567, 70.279, "Rahim Yar Khan Airport"),
+    (28.556, 77.100, "Delhi Airport"), (19.089, 72.868, "Mumbai Airport"),
+    (13.198, 77.706, "Bengaluru Airport"), (17.231, 78.429, "Hyderabad Airport"),
+    (12.990, 80.169, "Chennai Airport"), (22.654, 88.447, "Kolkata Airport"),
+    (31.709, 74.797, "Amritsar Airport"), (33.987, 74.774, "Srinagar Airport"),
+    (32.689, 74.837, "Jammu Airport"), (34.136, 77.546, "Leh Airport"),
+    (34.566, 69.212, "Kabul Airport"), (27.696, 85.359, "Kathmandu Airport"),
+    (23.843, 90.398, "Dhaka Airport"), (7.181, 79.884, "Colombo Airport"),
+    (41.258, 69.281, "Tashkent Airport"), (43.352, 77.040, "Almaty Airport"),
+    (43.061, 74.477, "Bishkek Airport"), (38.543, 68.825, "Dushanbe Airport"),
+    (40.467, 50.047, "Baku Airport"), (41.669, 44.955, "Tbilisi Airport"),
+    # Middle East & Turkey
+    (25.273, 51.608, "Hamad Airport"), (25.253, 55.366, "Dubai Airport"),
+    (24.896, 55.161, "Dubai South Airport"), (24.433, 54.651, "Abu Dhabi Airport"),
+    (25.329, 55.517, "Sharjah Airport"), (25.613, 55.939, "Ras Al Khaimah Airport"),
+    (23.593, 58.284, "Muscat Airport"), (17.039, 54.091, "Salalah Airport"),
+    (24.387, 56.624, "Suhar Airport"), (19.502, 57.641, "Duqm Airport"),
+    (24.957, 46.699, "Riyadh Airport"), (21.679, 39.156, "Jeddah Airport"),
+    (26.471, 49.798, "Dammam Airport"), (24.553, 39.705, "Madinah Airport"),
+    (18.240, 42.656, "Abha Airport"), (29.226, 47.969, "Kuwait Airport"),
+    (26.271, 50.634, "Bahrain Airport"), (31.723, 35.993, "Amman Airport"),
+    (30.122, 31.406, "Cairo Airport"), (27.977, 34.395, "Sharm El Sheikh Airport"),
+    (41.275, 28.752, "Istanbul Airport"), (40.898, 29.309, "Sabiha Gokcen Airport"),
+    (40.128, 32.995, "Ankara Airport"), (36.899, 30.801, "Antalya Airport"),
+    # Europe, East/SE Asia, Americas & Oceania
+    (51.470, -0.454, "Heathrow Airport"), (51.153, -0.182, "Gatwick Airport"),
+    (53.354, -2.275, "Manchester Airport"), (49.009, 2.548, "Paris CDG Airport"),
+    (52.308, 4.764, "Amsterdam Airport"), (50.037, 8.562, "Frankfurt Airport"),
+    (48.354, 11.786, "Munich Airport"), (47.465, 8.549, "Zurich Airport"),
+    (41.800, 12.239, "Rome Airport"), (45.630, 8.728, "Milan Airport"),
+    (40.472, -3.561, "Madrid Airport"), (41.297, 2.078, "Barcelona Airport"),
+    (48.110, 16.570, "Vienna Airport"), (37.936, 23.944, "Athens Airport"),
+    (1.364, 103.991, "Singapore Airport"), (2.746, 101.710, "Kuala Lumpur Airport"),
+    (13.689, 100.750, "Bangkok Airport"), (22.308, 113.918, "Hong Kong Airport"),
+    (35.549, 139.780, "Tokyo Haneda Airport"), (35.764, 140.386, "Tokyo Narita Airport"),
+    (37.460, 126.441, "Seoul Incheon Airport"), (40.080, 116.585, "Beijing Airport"),
+    (31.144, 121.808, "Shanghai Airport"), (40.641, -73.778, "New York JFK Airport"),
+    (40.692, -74.169, "Newark Airport"), (38.947, -77.456, "Washington Dulles"),
+    (41.974, -87.907, "Chicago O'Hare Airport"), (33.640, -84.427, "Atlanta Airport"),
+    (32.899, -97.040, "Dallas Fort Worth"), (33.942, -118.408, "Los Angeles Airport"),
+    (37.621, -122.379, "San Francisco Airport"), (43.677, -79.625, "Toronto Airport"),
+    (-33.946, 151.177, "Sydney Airport"), (-37.673, 144.843, "Melbourne Airport"),
+]
+
+
+def _is_non_commercial_aerodrome(name, tags=None):
+    low = (name or "").lower()
+    if any(w in low for w in NON_COMMERCIAL_AIRPORT_WORDS):
+        return True
+    if tags:
+        if tags.get("military") or tags.get("landuse") == "military":
+            return True
+        atype = str(tags.get("aerodrome:type", "")).lower()
+        if any(m in atype for m in ("military", "private", "gliding", "airfield")):
+            return True
+    return False
 # =====================================================
 
 
@@ -252,6 +327,7 @@ def load_timeline_points(selected_files):
                         "mode": str(p.get("mode", "ground")).strip() or "ground",
                         "is_visit": bool(p.get("is_visit", False)),
                         "dwell_min": float(p.get("dwell_min", 0.0)),
+                        **({"auto_plot_override": bool(p["auto_plot_override"])} if "auto_plot_override" in p else {}),
                     })
         if isinstance(data, list) or "semanticSegments" in data:
             segs = data if isinstance(data, list) else data.get("semanticSegments", [])
@@ -438,50 +514,138 @@ def load_timeline_points(selected_files):
     return cleaned, year_detected
 
 
-def verify_and_curve_flights(points, osm_landmarks):
-    """
-    Airport-aware flight verification:
-    - A segment (or pre-curved flight block) is only kept/curved as a flight if BOTH endpoints are within
-      28 km of a real IATA airport (for 60-650 km) OR >= 650 km with airport evidence / >= 1200 km.
-    - Prevents false flights between cities without airports (e.g. Lahore -> Murree).
-    """
-    airports = [(lm["lat"], lm["lon"]) for lm in (osm_landmarks or []) if lm.get("is_airport")]
+def build_ground_curve_arc(p1, p2, idx_hint=0):
+    """Generate a gentle curved road/ground arc when two cities lack connecting road points or OSRM routing."""
+    d_km = haversine_km(p1["lat"], p1["lon"], p2["lat"], p2["lon"])
+    n_steps = max(8, min(32, int(math.ceil(d_km / 3.5))))
+    lat1, lon1 = p1["lat"], p1["lon"]
+    lat2, lon2 = p2["lat"], p2["lon"]
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    cos_mid = max(0.25, math.cos(math.radians((lat1 + lat2) * 0.5)))
+    dx = dlon * cos_mid
+    dy = dlat
+    chord = math.hypot(dx, dy)
+    if chord < 1e-6:
+        return []
+    nx, ny = -dy / chord, dx / chord
+    sign = 1.0 if (idx_hint % 2 == 0) else -1.0
+    arc_h = chord * 0.14 * sign
+    ctrl_lat = (lat1 + lat2) * 0.5 + ny * arc_h
+    ctrl_lon = (lon1 + lon2) * 0.5 + (nx * arc_h) / cos_mid
 
-    def _near_airport(pt, max_km):
+    arc_pts = []
+    for k in range(1, n_steps):
+        t = k / n_steps
+        omt = 1.0 - t
+        lat = omt * omt * lat1 + 2.0 * omt * t * ctrl_lat + t * t * lat2
+        lon = omt * omt * lon1 + 2.0 * omt * t * ctrl_lon + t * t * lon2
+        ts = p1["ts"] + t * (p2["ts"] - p1["ts"])
+        dt = datetime.fromtimestamp(ts, tz=p1["dt"].tzinfo)
+        arc_pts.append({
+            "ts": ts,
+            "dt": dt,
+            "lat": lat,
+            "lon": lon,
+            "place": p1.get("place", "") if t < 0.45 else p2.get("place", ""),
+            "mode": "ground",
+            "is_visit": False,
+            "dwell_min": 0.0,
+        })
+    return arc_pts
+
+
+def verify_and_curve_flights(points, osm_landmarks, curve_unrouted_ground=True):
+    """
+    Commercial-airport-aware flight verification + smooth ground curves:
+    - Merges contiguous >= 195 km/h aerial runs (even across pre-interpolated clean JSON chords).
+    - Converts direct city-to-city hops to curved Airplane arcs ONLY when both endpoints have real
+      civil/commercial passenger airports (or valid flight_candidate / ultra-long >= 1,100 km hops).
+    - Prevents false flights at military airbases / small strips (e.g. Nowshera, Murree, Tarbela, Chilas).
+    - Turns any remaining un-snapped straight ground jump (>= 14 km) into a smooth curved ground arc
+      so routes never render as harsh ruler-straight lines.
+    """
+    osm_civil_airports = [
+        (lm["lat"], lm["lon"], lm.get("is_commercial", False))
+        for lm in (osm_landmarks or [])
+        if lm.get("is_airport") and not _is_non_commercial_aerodrome(lm.get("name", ""))
+    ]
+
+    def _near_airport(pt, max_km=28.0):
+        for alat, alon, _ in COMMERCIAL_AIRPORTS:
+            if haversine_km(pt["lat"], pt["lon"], alat, alon) <= max_km:
+                return True
         pl = pt.get("place", "").lower()
-        if "airport" in pl or "aerodrome" in pl:
+        if ("airport" in pl or "aerodrome" in pl) and not _is_non_commercial_aerodrome(pl):
             return True
-        return any(haversine_km(pt["lat"], pt["lon"], alat, alon) <= max_km for alat, alon in airports)
+        lim = min(max_km, 24.0)
+        for alat, alon, is_comm in osm_civil_airports:
+            if is_comm and haversine_km(pt["lat"], pt["lon"], alat, alon) <= lim:
+                return True
+        return False
 
-    def _is_valid_flight_pair(p_start, p_end):
+    def _is_valid_flight_pair(p_start, p_end, is_cand=False):
         d = haversine_km(p_start["lat"], p_start["lon"], p_end["lat"], p_end["lon"])
-        if d < 60.0:
+        if d < (60.0 if is_cand else 195.0):
             return False
-        both_airports = _near_airport(p_start, 28.0) and _near_airport(p_end, 28.0)
-        one_airport_long = d >= 650.0 and (_near_airport(p_start, 40.0) or _near_airport(p_end, 40.0))
-        return both_airports or one_airport_long or d >= 1200.0
+        both_airports = _near_airport(p_start, 28.0 if not is_cand else 32.0) and _near_airport(p_end, 28.0 if not is_cand else 32.0)
+        one_airport_long = d >= 550.0 and (_near_airport(p_start, 45.0) or _near_airport(p_end, 45.0))
+        if is_cand:
+            return both_airports or one_airport_long or d >= 1100.0
+        # Un-tagged direct jump between cities: convert to plane if both cities have real civil airports (or >= 1,100 km transcontinental)
+        return both_airports or d >= 1100.0
 
-    # First handle contiguous pre-existing "flight" blocks (e.g. loaded from saved *_clean.json)
-    pts = [dict(p) for p in points]
+    # Collapse contiguous high-speed >= 195 km/h aerial runs (recovers flights from pre-chopped *_clean.json!)
+    raw_pts = [dict(p) for p in points]
+    merged_pts = [raw_pts[0]]
+    idx = 1
+    while idx < len(raw_pts):
+        prev = merged_pts[-1]
+        cur = raw_pts[idx]
+        d_step = haversine_km(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
+        dt_hr = max((cur["ts"] - prev["ts"]) / 3600.0, 1e-4)
+        spd_kmh = d_step / dt_hr
+        if spd_kmh >= 195.0 and d_step >= 0.3 and cur.get("mode") not in ("flight", "flight_candidate"):
+            j = idx
+            while j + 1 < len(raw_pts) and not raw_pts[j].get("is_visit"):
+                nxt = raw_pts[j + 1]
+                nd = haversine_km(raw_pts[j]["lat"], raw_pts[j]["lon"], nxt["lat"], nxt["lon"])
+                ndt = max((nxt["ts"] - raw_pts[j]["ts"]) / 3600.0, 1e-4)
+                if nd / ndt >= 195.0 and nd >= 0.3:
+                    j += 1
+                else:
+                    break
+            span_d = haversine_km(prev["lat"], prev["lon"], raw_pts[j]["lat"], raw_pts[j]["lon"])
+            if span_d >= 75.0 and _is_valid_flight_pair(prev, raw_pts[j], is_cand=True):
+                end_p = dict(raw_pts[j])
+                prev["mode"] = "flight_candidate"
+                end_p["mode"] = "flight_candidate"
+                merged_pts.append(end_p)
+                idx = j + 1
+                continue
+        merged_pts.append(cur)
+        idx += 1
+
+    # Validate any pre-existing "flight" blocks cleanly
     i = 0
-    while i < len(pts):
-        if pts[i].get("mode") == "flight":
+    while i < len(merged_pts):
+        if merged_pts[i].get("mode") == "flight":
             j = i
-            while j < len(pts) and pts[j].get("mode") == "flight":
+            while j < len(merged_pts) and merged_pts[j].get("mode") == "flight":
                 j += 1
-            anchor_a = pts[max(0, i - 1)]
-            anchor_b = pts[j - 1]
-            if not _is_valid_flight_pair(anchor_a, anchor_b):
+            anchor_a = merged_pts[max(0, i - 1)]
+            anchor_b = merged_pts[j - 1]
+            if not _is_valid_flight_pair(anchor_a, anchor_b, is_cand=True):
                 for k in range(i, j):
-                    pts[k]["mode"] = "ground"
+                    merged_pts[k]["mode"] = "ground"
             i = j
         else:
             i += 1
 
-    out = [pts[0]]
-    for i in range(1, len(pts)):
+    out = [merged_pts[0]]
+    for i in range(1, len(merged_pts)):
         prev = out[-1]
-        curr = dict(pts[i])
+        curr = dict(merged_pts[i])
         if curr.get("mode") == "flight":
             out.append(curr)
             continue
@@ -490,11 +654,13 @@ def verify_and_curve_flights(points, osm_landmarks):
         if curr.get("mode") == "flight_candidate":
             curr["mode"] = "ground"
 
-        if d >= 60.0 and (is_cand or d >= 180.0) and _is_valid_flight_pair(prev, curr):
+        if _is_valid_flight_pair(prev, curr, is_cand=is_cand):
             prev_copy = dict(prev)
             out[-1] = prev_copy
             out.extend(build_flight_arc(prev_copy, curr))
             curr["mode"] = "flight"
+        elif curve_unrouted_ground and d >= 14.0:
+            out.extend(build_ground_curve_arc(prev, curr, idx_hint=i))
         out.append(curr)
 
     return out
@@ -620,7 +786,7 @@ def fetch_osm_map_landmarks(points, session):
     w_lon = round(min(lons) - 0.18, 2)
     e_lon = round(max(lons) + 0.18, 2)
 
-    key = hashlib.md5(f"v3_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v4_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
     cache_path = os.path.join(TILE_CACHE_DIR, f"osm_places_{key}.json")
 
     if os.path.exists(cache_path):
@@ -639,7 +805,7 @@ def fetch_osm_map_landmarks(points, session):
       node["place"~"{place_regex}"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
       nwr["aeroway"="aerodrome"]["iata"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
     );
-    out center;
+    out tags center;
     """
     landmarks = []
     try:
@@ -649,9 +815,17 @@ def fetch_osm_map_landmarks(points, session):
             seen_names = set()
             for el in els:
                 tags = el.get("tags", {})
-                name = (tags.get("name:en") or tags.get("name") or "").strip()
-                if not name or len(name) > 28:
+                orig_name = (tags.get("name:en") or tags.get("name") or "").strip()
+                if not orig_name:
                     continue
+                is_airport = bool(tags.get("aeroway") == "aerodrome")
+                if not is_airport and len(orig_name) > 28:
+                    continue
+                if is_airport and _is_non_commercial_aerodrome(orig_name, tags):
+                    continue
+                name = orig_name.replace("International Airport", "Airport").replace("Domestic Airport", "Airport")
+                if len(name) > 28:
+                    name = name[:28].strip()
                 low = name.lower()
                 if low in seen_names:
                     continue
@@ -660,7 +834,11 @@ def fetch_osm_map_landmarks(points, session):
                 if lat_v is None or lon_v is None:
                     continue
                 seen_names.add(low)
-                is_airport = bool(tags.get("aeroway") == "aerodrome")
+                is_commercial = is_airport and (
+                    "international" in orig_name.lower()
+                    or "intl" in orig_name.lower()
+                    or any(w in str(tags.get("aerodrome:type", "")).lower() for w in ("international", "public", "regional", "commercial"))
+                )
                 ptype = "airport" if is_airport else tags.get("place", "suburb")
                 # Tier: 1=city (always visible), 2=airport/town (visible z>=8.0), 3=suburb (visible z>=11.2)
                 tier = 1 if ptype == "city" else (2 if ptype in ("town", "airport") else 3)
@@ -677,6 +855,7 @@ def fetch_osm_map_landmarks(points, session):
                     "tier": tier,
                     "pop": pop,
                     "is_airport": is_airport,
+                    "is_commercial": is_commercial,
                 })
             # Sort by tier then population descending so major cities win label space
             landmarks.sort(key=lambda x: (x["tier"], -x["pop"], x["name"]))
@@ -684,7 +863,17 @@ def fetch_osm_map_landmarks(points, session):
                 json.dump(landmarks, f)
             print(f"  Cached {len(landmarks)} map cities & landmarks.")
     except Exception:
-        print("  (Skipped OSM landmark fetch - using Esri map labels only.)")
+        # Graceful offline fallback to legacy v3 cache if present
+        v3_key = hashlib.md5(f"v3_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
+        v3_path = os.path.join(TILE_CACHE_DIR, f"osm_places_{v3_key}.json")
+        if os.path.exists(v3_path):
+            try:
+                with open(v3_path, "r", encoding="utf-8") as f:
+                    landmarks = json.load(f)
+            except Exception:
+                pass
+        if not landmarks:
+            print("  (Skipped OSM landmark fetch - using Esri map labels only.)")
 
     return landmarks
 
@@ -1028,7 +1217,7 @@ def subdivide_long_ground_segments(points, max_step_km=4.0):
     return out
 
 
-def detect_hubs(points, radius_km=9.0, min_pts=30):
+def detect_hubs(points, radius_km=9.0, min_pts=24):
     """
     Detect major city Hubs (central point + steady zoomed-in city framing).
     Inside a hub (<= 9 km from center), the camera stays steadily locked and zoomed in.
@@ -1063,7 +1252,7 @@ def detect_hubs(points, radius_km=9.0, min_pts=30):
         # Zoomed IN nicely inside city hubs (11.6 - 12.6)
         hub_z = min(12.6, max(11.6, math.log2(360.0 / (sp_lon * 2.1)), math.log2(180.0 / (sp_lat * 2.1)) - 0.1))
         hubs.append({"id": len(hubs), "lat": hlat, "lon": hlon, "zoom": hub_z, "count": len(members)})
-        if len(hubs) >= 8:
+        if len(hubs) >= 16:
             break
 
     hub_ids = [-1] * n
@@ -1196,7 +1385,10 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
         return auto_plot, follow_sec
 
     is_reel = montage_strength >= 0.9
-    target_hero_s = 60.0 if is_reel else 115.0
+    target_hero_s = 68.0 if is_reel else 108.0
+    # Aim to keep ~1,250-1,850 km FOLLOW on Smart Reel (if available) so 1-2m videos don't skip too aggressively on medium timelines
+    min_target_follow_km = 1250.0 if is_reel else 2100.0
+    cur_follow_km = cum_km[-1]
 
     month_keys = [(p["dt"].year, p["dt"].month) for p in points]
     month_orig_s = defaultdict(float)
@@ -1204,7 +1396,7 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
         month_orig_s[month_keys[i]] += follow_sec[i]
     month_rem_s = dict(month_orig_s)
     min_month_keep = {
-        m: min(s * 0.25, 0.95 if is_reel else 1.8)
+        m: min(s * 0.18, 0.65 if is_reel else 1.4)
         for m, s in month_orig_s.items()
         if s >= 1.5
     }
@@ -1224,25 +1416,29 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
             is_new_area[i] = True
 
     loop_specs = (
-        [(0.035, 30.0, 140.0), (0.065, 25.0, 420.0), (0.10, 21.0, 820.0)]
+        [(0.035, 365.0, 180.0), (0.065, 30.0, 440.0), (0.10, 21.0, 820.0)]
         if is_reel else
-        [(0.035, 10.0, 140.0), (0.065, 10.0, 320.0), (0.10, 15.0, 680.0)]
+        [(0.035, 180.0, 150.0), (0.065, 15.0, 340.0), (0.10, 15.0, 680.0)]
     )
     cands = []
     seen_pair = set()
     for node_deg, max_days, max_km in loop_specs:
         nodes = [(round(p["lat"] / node_deg), round(p["lon"] / node_deg)) for p in points]
         recent_visits = defaultdict(list)
-        max_gap = 10.0 if (is_reel and max_km <= 450.0) else 8.5
+        max_gap = 10.5 if (is_reel and max_km <= 450.0) else 8.5
+        keep_hist = 28 if node_deg <= 0.04 else 12
         for i in range(1, n):
             if points[i].get("mode") == "flight":
                 recent_visits.clear()
                 continue
             nd = nodes[i]
-            for prev_i in recent_visits[nd][-10:]:
+            for prev_i in recent_visits[nd][-keep_hist:]:
                 gap_km = haversine_km(points[prev_i]["lat"], points[prev_i]["lon"], points[i]["lat"], points[i]["lon"])
                 days = (points[i]["ts"] - points[prev_i]["ts"]) / 86400.0
                 km = cum_km[i] - cum_km[prev_i]
+                same_metro = (hub_dists[prev_i] <= 15.0 and hub_dists[i] <= 15.0)
+                if not same_metro and days > (30.0 if is_reel else 15.0):
+                    continue
                 if (i - prev_i) >= 4 and gap_km <= max_gap and days <= max_days and 2.5 <= km <= max_km:
                     pair = (prev_i + 1, i)
                     if pair not in seen_pair and not any(points[k].get("mode") == "flight" for k in range(prev_i + 1, i + 1)):
@@ -1250,24 +1446,25 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
                         save_s = sum(follow_sec[k] for k in range(prev_i + 1, i + 1))
                         if save_s >= 0.12:
                             new_cells = sum(1 for k in range(prev_i + 1, i + 1) if is_new_area[k] and hub_dists[k] > 22.0)
-                            # Keep major multi-region first-time expeditions on Hero; allow unique short/medium side-loops to auto-plot cleanly!
+                            # Keep major multi-region first-time expeditions on Hero; allow unique short/medium side-loops & repeat city loops to auto-plot!
                             hit_pins = {pi for pi in range(prev_i + 1, i + 1) if pi in pin_hit_indices}
                             if new_cells >= 7 or len(hit_pins) >= 4:
                                 continue
                             pin_cnt = sum(1 for k in range(prev_i + 1, i + 1) if k in near_pin)
                             hub_frac = sum(1 for k in range(prev_i + 1, i + 1) if hub_dists[k] <= 12.0) / max(1, i - prev_i)
-                            novelty = new_cells * 70.0 + pin_cnt * 24.0 + days * 1.2 + gap_km * 1.2 - hub_frac * 18.0
+                            # Prefer cutting heavy same-city/same-area wandering first, saving distinct new routes
+                            novelty = new_cells * 70.0 + pin_cnt * 24.0 + gap_km * 1.2 - hub_frac * 28.0
                             score = novelty / max(min(save_s, 10.0), 0.2)
                             cands.append((score, prev_i + 1, i))
             recent_visits[nd].append(i)
-            if len(recent_visits[nd]) > 10:
+            if len(recent_visits[nd]) > keep_hist:
                 recent_visits[nd].pop(0)
 
     cands.sort(key=lambda x: x[0])
 
-    # Protect opening city impression (first ~1-2 real trips) + ~8 km of FOLLOW routes in EVERY Hub
+    # Protect opening city impression (first ~1-2 real trips) + distinct route coverage per Hub with max lingering ceiling
     open_protect_end = 1
-    while open_protect_end < n - 1 and cum_km[open_protect_end] < min(26.0, cum_km[-1] * 0.05):
+    while open_protect_end < n - 1 and cum_km[open_protect_end] < min(24.0, cum_km[-1] * 0.05):
         open_protect_end += 1
 
     hub_orig_km = defaultdict(float)
@@ -1275,33 +1472,54 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
         if hub_ids[k] >= 0:
             hub_orig_km[hub_ids[k]] += seg_dists[k]
     hub_rem_km = dict(hub_orig_km)
-    min_hub_follow_km = {hid: min(km * 0.30, 8.5 if is_reel else 20.0) for hid, km in hub_orig_km.items()}
+    min_hub_follow_km = {hid: min(km * 0.25, 7.0 if is_reel else 15.0) for hid, km in hub_orig_km.items()}
+    max_hub_follow_km = {hid: (17.0 if is_reel else 30.0) for hid in hub_orig_km}
+
+    # Live grid cell coverage counts (~5 km cells) so overlapping repeat city streets auto-plot while distinct streets stay!
+    cell_045 = [(round(p["lat"] / 0.045), round(p["lon"] / 0.045)) for p in points]
+    follow_cell_cnt = defaultdict(int)
+    for c in cell_045:
+        follow_cell_cnt[c] += 1
 
     is_follow = [True] * n
     cur_fs = total_scenic_s
     for _, bi, bj in cands:
-        if cur_fs <= target_hero_s:
+        # Stop once global follow-km/duration target is balanced AND no city Hub is still lingering over its budget
+        over_hub_budget = any(hub_rem_km[h] > max_hub_follow_km[h] for h in hub_rem_km)
+        if (cur_fs <= target_hero_s or cur_follow_km <= min_target_follow_km) and not over_hub_budget:
             break
-        # Never auto-plot the opening city routes so the start cleanly follows 1-2 real trips first!
         if bi <= open_protect_end:
             continue
+        touches_over_hub = any(hub_ids[k] >= 0 and hub_rem_km[hub_ids[k]] > max_hub_follow_km[hub_ids[k]] for k in range(bi, bj + 1))
+        if (cur_fs <= target_hero_s or cur_follow_km <= min_target_follow_km) and not touches_over_hub:
+            continue
+
         gain_s = 0.0
+        gain_km = 0.0
         m_delta = defaultdict(float)
         h_delta = defaultdict(float)
+        c_delta = defaultdict(int)
         for k in range(bi, bj + 1):
             if is_follow[k]:
                 if points[k].get("auto_plot_override") is False:
                     continue
                 gain_s += follow_sec[k]
+                gain_km += seg_dists[k]
                 m_delta[month_keys[k]] += follow_sec[k]
                 if hub_ids[k] >= 0:
                     h_delta[hub_ids[k]] += seg_dists[k]
+                c_delta[cell_045[k]] += 1
         if gain_s < 0.2:
             continue
         if any(month_rem_s[m] - dm < min_month_keep.get(m, 0.0) for m, dm in m_delta.items()):
             continue
         if any(hub_rem_km[h] - dkm < min_hub_follow_km.get(h, 0.0) for h, dkm in h_delta.items()):
             continue
+        # Keep distinct non-overlapping city routes when hub is already reasonably concise
+        if not touches_over_hub and h_delta:
+            unique_cells_lost = sum(1 for c, dc in c_delta.items() if follow_cell_cnt[c] <= dc)
+            if unique_cells_lost > max(2, len(c_delta) // 2):
+                continue
 
         left = bi
         while left > 1 and not is_follow[left - 1]:
@@ -1309,14 +1527,16 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
         right = bj
         while right < n - 1 and not is_follow[right + 1]:
             right += 1
-        if haversine_km(points[left - 1]["lat"], points[left - 1]["lon"], points[right]["lat"], points[right]["lon"]) > 10.5:
+        if haversine_km(points[left - 1]["lat"], points[left - 1]["lon"], points[right]["lat"], points[right]["lon"]) > 11.5:
             continue
 
         for k in range(bi, bj + 1):
             if is_follow[k] and points[k].get("auto_plot_override") is not False:
                 is_follow[k] = False
                 cur_fs -= follow_sec[k]
+                cur_follow_km -= seg_dists[k]
                 month_rem_s[month_keys[k]] -= follow_sec[k]
+                follow_cell_cnt[cell_045[k]] -= 1
                 if hub_ids[k] >= 0:
                     hub_rem_km[hub_ids[k]] -= seg_dists[k]
 
@@ -1403,7 +1623,7 @@ def _smooth_ground_run(run_pts):
     if len(pruned) <= 3:
         return pruned
 
-    # Step 3: 1 gentle corner-smoothing Chaikin pass on close vertices (<3.5 km) so curves flow cleanly
+    # Step 3: 1 gentle corner-smoothing Chaikin pass on road vertices (<8.5 km) so turns flow cleanly
     out = [pruned[0]]
     for i in range(1, len(pruned) - 1):
         a = pruned[i - 1]
@@ -1411,7 +1631,7 @@ def _smooth_ground_run(run_pts):
         c = pruned[i + 1]
         d_ab = haversine_km(a["lat"], a["lon"], b["lat"], b["lon"])
         d_bc = haversine_km(b["lat"], b["lon"], c["lat"], c["lon"])
-        if d_ab < 3.5 and d_bc < 3.5 and not b.get("_pin_lock") and not b.get("_loop_anchor"):
+        if d_ab < 8.5 and d_bc < 8.5 and not b.get("_pin_lock") and not b.get("_loop_anchor"):
             q1 = dict(b)
             q1["lat"] = 0.75 * b["lat"] + 0.25 * a["lat"]
             q1["lon"] = 0.75 * b["lon"] + 0.25 * a["lon"]
@@ -1554,7 +1774,7 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
         for lp in bg_loops:
             lp["km"] *= bg_sc
 
-    # Map Hero points to Hubs + 2-pass visual-zoom-calibrated smooth speed (zero speed spikes!)
+    # Map Hero points to Hubs + Transit Corridor detection (pass-through past Hubs stays highway speed!)
     h_hub_ids = [-1] * nh
     h_hub_dists = [999.0] * nh
     for k, p in enumerate(hero_pts):
@@ -1567,6 +1787,16 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
         if bd <= 10.5:
             h_hub_ids[k] = bh
 
+    eff_dh = list(h_hub_dists)
+    for k in range(nh):
+        if h_hub_dists[k] <= 18.0 and hero_pts[k].get("mode") != "flight":
+            k0 = max(0, k - 12)
+            k1 = min(nh - 1, k + 12)
+            span_disp = haversine_km(hero_pts[k0]["lat"], hero_pts[k0]["lon"], hero_pts[k1]["lat"], hero_pts[k1]["lon"])
+            # Moving cleanly across a >= 22 km corridor past/through an intermediate hub -> treat as fast transit!
+            if span_disp >= 22.0 and (h_cum_km[k1] - h_cum_km[k0]) <= span_disp * 1.45:
+                eff_dh[k] = max(eff_dh[k], 24.0)
+
     z_off_nom = 0.90
     h_reg_z = compute_regime_zooms(hero_pts, hubs, h_hub_ids, z_off=z_off_nom)
     raw_spd = np.zeros(nh, dtype=np.float64)
@@ -1575,19 +1805,19 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
         if hero_pts[k].get("mode") == "flight" or hero_pts[k - 1].get("mode") == "flight":
             raw_spd[k] = 300.0
         else:
-            dh = h_hub_dists[k]
+            dh = eff_dh[k]
             if dh <= 9.5:
-                # Calm, gradual movement inside city Hubs
+                # Calm, gradual movement inside true city Hubs
                 raw_spd[k] = 92.0
             elif dh <= 20.0:
                 ramp = (dh - 9.5) / 10.5
                 ramp = ramp * ramp * (3.0 - 2.0 * ramp)
-                raw_spd[k] = 92.0 + 138.0 * ramp
+                raw_spd[k] = 92.0 + 143.0 * ramp
             else:
                 # Long far-away inter-city stretches accelerate briskly and smoothly
-                ramp2 = min(1.0, (dh - 20.0) / 50.0)
+                ramp2 = min(1.0, (dh - 20.0) / 48.0)
                 ramp2 = ramp2 * ramp2 * (3.0 - 2.0 * ramp2)
-                raw_spd[k] = 230.0 + 165.0 * ramp2
+                raw_spd[k] = 235.0 + 170.0 * ramp2
 
     spd_smooth = _gaussian_smooth_1d(raw_spd, 6.0)
     init_zoom = _gaussian_smooth_1d(h_reg_z, 12.0)
@@ -1604,7 +1834,7 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
         tot = sum(dt_list)
         if tot_target is None or tot <= tot_target * 1.05:
             return
-        # Never compress opening ~3.0s or ending ~3.0s (2x zoom transitions!), nor city Hubs (<= 11 km)
+        # Never compress opening ~3.0s or ending ~3.0s (2x zoom transitions!)
         cum_t = [0.0] * nh
         for k in range(1, nh):
             cum_t[k] = cum_t[k - 1] + dt_list[k]
@@ -1612,7 +1842,7 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
             1.0 if (
                 k > 0
                 and hero_pts[k].get("mode") != "flight"
-                and h_hub_dists[k] > 11.0
+                and eff_dh[k] > 11.0
                 and cum_t[k] > 3.0
                 and (tot - cum_t[k]) > 3.0
             ) else 0.0
@@ -1625,8 +1855,24 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
             hw_sc = min(2.05, hw_sum / max(target_hw, 1.0))
             for k in range(1, nh):
                 if hw_mask[k] > 0.0:
-                    w_dist = min(1.0, (h_hub_dists[k] - 11.0) / 18.0)
+                    w_dist = min(1.0, (eff_dh[k] - 11.0) / 18.0)
                     dt_list[k] /= (1.0 + (hw_sc - 1.0) * w_dist)
+
+        # Stage 2: If still above target duration (e.g., 100% manual FOLLOW or dense city timeline),
+        # gently scale middle travel so Recommended stays around 60-90s max while keeping cities ~2x calmer than highways!
+        tot2 = sum(dt_list)
+        max_cap = tot_target * 1.25  # ~75s for 60s Smart Reel, ~125s for 100s Balanced (never 4 mins!)
+        if tot2 > max_cap:
+            mid_sum = sum(dt_list[k] for k in range(1, nh) if cum_t[k] > 3.0 and (tot - cum_t[k]) > 3.0)
+            if mid_sum > 6.0:
+                fixed = tot2 - mid_sum
+                want_mid = max(mid_sum * 0.25, tot_target - fixed)
+                g_sc = min(3.8, mid_sum / max(want_mid, 1.0))
+                for k in range(1, nh):
+                    if cum_t[k] > 3.0 and (tot - cum_t[k]) > 3.0:
+                        # Protect city Hubs slightly more than open roads so relative rhythm holds cleanly
+                        k_sc = g_sc * (0.85 if eff_dh[k] <= 11.0 else 1.12)
+                        dt_list[k] /= max(1.0, k_sc)
 
     _compress_highways_only(hero_dt_sec, target_hero_s)
 
@@ -2486,8 +2732,8 @@ def prepare_timeline_render_data(points):
     auto_bal, _ = _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=0.55)
     auto_scenic, _ = _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=0.0)
 
-    track_reel = build_dual_track(points, seg_dists, cum_km, auto_reel, pins, hubs, target_hero_s=62.0)
-    track_bal = build_dual_track(points, seg_dists, cum_km, auto_bal, pins, hubs, target_hero_s=115.0)
+    track_reel = build_dual_track(points, seg_dists, cum_km, auto_reel, pins, hubs, target_hero_s=60.0)
+    track_bal = build_dual_track(points, seg_dists, cum_km, auto_bal, pins, hubs, target_hero_s=100.0)
     track_scenic = build_dual_track(points, seg_dists, cum_km, auto_scenic, pins, hubs, target_hero_s=None)
 
     return {
@@ -2665,32 +2911,80 @@ def _build_trip_blocks(points, seg_dists, auto_flags, hub_ids=None, hubs=None):
     return blocks
 
 
+def _parse_block_selection(expr, max_n):
+    """Parse '1-5', '1,2,3', '1,3-5', or 'all' into 0-based sorted valid block indices."""
+    s = (expr or "").strip().lower()
+    if not s or max_n <= 0:
+        return []
+    if s in ("all", "*"):
+        return list(range(max_n))
+    selected = set()
+    for part in s.replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                a, b = int(bounds[0]), int(bounds[1])
+                if a > b:
+                    a, b = b, a
+                for v in range(max(1, a), min(max_n, b) + 1):
+                    selected.add(v - 1)
+        elif part.isdigit():
+            v = int(part)
+            if 1 <= v <= max_n:
+                selected.add(v - 1)
+    return sorted(selected)
+
+
+def _block_override_state(points, blk):
+    """Return 'AUTO-PLOT', 'FOLLOW', or 'AUTO' based on manual auto_plot_override flags in blk."""
+    vals = {points[j].get("auto_plot_override") for j in range(blk["i0"], blk["i1"] + 1) if points[j].get("mode") != "flight"}
+    if vals == {True}:
+        return "AUTO-PLOT"
+    if vals == {False}:
+        return "FOLLOW"
+    if True in vals or False in vals:
+        return "MANUAL"
+    return "AUTO"
+
+
 def maybe_review_and_edit_trips(prep, year):
     ans = input("\n[Optional] Review & edit trips / missing place names / auto-plot blocks? [y/N] (default N): ").strip().lower()
     if ans != "y":
         return prep
 
-    points = prep["points"]
+    points = [dict(p) for p in prep["points"]]
     while True:
         blocks = _build_trip_blocks(points, prep["seg_dists"], prep["auto_reel"], prep.get("hub_ids"), prep.get("hubs"))
-        print("\n" + "-" * 72)
+        tr_r = prep.get("track_reel", {})
+        follow_km = tr_r.get("hero_cum_km", [0.0])[-1] if tr_r else 0.0
+        total_km = prep["cum_km"][-1]
+        auto_km = max(0.0, total_km - follow_km)
+        est_s = max(12, int(round((tr_r.get("hero_weights", [0.0])[-1] if tr_r else 0.0) / BASE_POINTER_RATE)))
+
+        print("\n" + "-" * 78)
         print(f"  TRIP SUMMARY ({len(blocks)} blocks from {len(points):,} GPS points)")
-        print("-" * 72)
+        print("-" * 78)
         for bi, b in enumerate(blocks, start=1):
             d0 = points[b["i0"]]["dt"].strftime("%b %d")
             d1 = points[b["i1"]]["dt"].strftime("%b %d")
             dates = d0 if d0 == d1 else f"{d0}-{d1}"
-            print(f"  [{bi:>2}] {dates:<13} | {b['label']:<26} | {b['km']:>7,.0f} km | {b['mode']}")
-        print("-" * 72)
-        print("  Commands:  r <#> <New Name>  (rename)  |  t <#>  (toggle AUTO-PLOT/FOLLOW)")
-        print("             s  (save cleaned JSON)       |  Enter  (done, continue)")
+            ov = _block_override_state(points, b)
+            tag = f"{b['mode']}" if ov == "AUTO" or b["mode"] == "FLIGHT" else f"{b['mode']} *"
+            print(f"  [{bi:>2}] {dates:<13} | {b['label']:<26} | {b['km']:>7,.0f} km | {tag}")
+        print("-" * 78)
+        print(f"  Smart Reel: FOLLOW = {follow_km:,.0f} km (~{fmt_eta(est_s)})  |  AUTO-PLOT = {auto_km:,.0f} km  |  Total = {total_km:,.0f} km")
+        print("  (* = manually set; without * = AUTO-decided / Mixed)")
+        print("  Commands:  t <list/range>  cycle FOLLOW -> AUTO-PLOT -> MIXED(Auto)  (e.g. t1-5, t 1,2,3, t all)")
+        print("             f <list/range>  force FOLLOW   |  a <list/range>  force AUTO-PLOT  |  m <list/range>  reset to MIXED(Auto)")
+        print("             r <#> <Name>    rename block   |  s  save cleaned JSON         |  Enter  done, continue")
         cmd = input("  > ").strip()
         if not cmd:
             break
         if cmd.lower() == "s":
             save_dir = DATA_DIR if os.path.isdir(DATA_DIR) else BASE_DIR
             out_json = os.path.join(save_dir, "merged_timeline_clean.json")
-            total_km = prep["cum_km"][-1]
             with open(out_json, "w", encoding="utf-8") as f:
                 json.dump({
                     "year": year,
@@ -2711,28 +3005,64 @@ def maybe_review_and_edit_trips(prep, year):
                 }, f, indent=2)
             print(f"  Saved edits to: {os.path.relpath(out_json, BASE_DIR)}")
             continue
-        parts = cmd.split(None, 2)
-        if len(parts) >= 2 and parts[1].isdigit():
-            idx_b = int(parts[1]) - 1
-            if 0 <= idx_b < len(blocks):
+
+        # Parse both spaced ('t 1-5') and attached ('t1-5', 't1,2,3') single-letter commands
+        cmd_ch = cmd[0].lower()
+        if cmd_ch in ("t", "f", "a", "m"):
+            sel_str = cmd[1:].strip()
+            idxs = _parse_block_selection(sel_str, len(blocks))
+            if not idxs:
+                print("  No valid block numbers matched. Example: t 1-5  or  t 1,2,3  or  t all")
+                continue
+            editable = [i for i in idxs if blocks[i]["mode"] != "FLIGHT"]
+            if not editable:
+                print("  Flight blocks always use Airplane mode.")
+                continue
+            if cmd_ch == "f":
+                target_state = "FOLLOW"
+            elif cmd_ch == "a":
+                target_state = "AUTO-PLOT"
+            elif cmd_ch == "m":
+                target_state = "AUTO"
+            else:
+                # 3-way cycle based on first selected block: AUTO(Mixed) -> FOLLOW -> AUTO-PLOT -> AUTO(Mixed)
+                first_ov = _block_override_state(points, blocks[editable[0]])
+                if first_ov == "AUTO":
+                    target_state = "FOLLOW"
+                elif first_ov == "FOLLOW":
+                    target_state = "AUTO-PLOT"
+                else:
+                    target_state = "AUTO"
+
+            for idx_b in editable:
                 blk = blocks[idx_b]
-                if parts[0].lower() == "r" and len(parts) == 3:
-                    new_name = parts[2].strip()
+                for j in range(blk["i0"], blk["i1"] + 1):
+                    if target_state == "FOLLOW":
+                        points[j]["auto_plot_override"] = False
+                    elif target_state == "AUTO-PLOT":
+                        points[j]["auto_plot_override"] = True
+                    else:
+                        points[j].pop("auto_plot_override", None)
+            prep = prepare_timeline_render_data(points)
+            points = [dict(p) for p in prep["points"]]
+            label_s = "MIXED (Auto)" if target_state == "AUTO" else target_state
+            print(f"  Updated {len(editable)} block(s) -> {label_s}")
+            continue
+
+        parts = cmd.split(None, 2)
+        if parts[0].lower() == "r" and len(parts) == 3:
+            idxs = _parse_block_selection(parts[1], len(blocks))
+            if idxs:
+                new_name = parts[2].strip()
+                for idx_b in idxs:
+                    blk = blocks[idx_b]
                     for j in range(blk["i0"], blk["i1"] + 1):
                         points[j]["place"] = new_name
-                    prep = prepare_timeline_render_data(points)
-                    points = prep["points"]
-                    print(f"  Renamed block {idx_b + 1} -> '{new_name}'")
-                elif parts[0].lower() == "t":
-                    if blk["mode"] == "FLIGHT":
-                        print("  Flight blocks always use Airplane mode.")
-                    else:
-                        new_val = (blk["mode"] != "AUTO-PLOT")
-                        for j in range(blk["i0"], blk["i1"] + 1):
-                            points[j]["auto_plot_override"] = new_val
-                        prep = prepare_timeline_render_data(points)
-                        points = prep["points"]
-                        print(f"  Toggled block {idx_b + 1} -> {'AUTO-PLOT' if new_val else 'FOLLOW'}")
+                prep = prepare_timeline_render_data(points)
+                points = [dict(p) for p in prep["points"]]
+                print(f"  Renamed {len(idxs)} block(s) -> '{new_name}'")
+            else:
+                print("  Usage: r <#> <New Name> (or r 1-3 New Name)")
     return prep
 
 
@@ -3628,6 +3958,10 @@ if __name__ == "__main__":
     all_jsons = find_json_files()
     chosen_jsons, merged_flag = select_json_files(all_jsons)
     pts, yr = load_timeline_points(chosen_jsons)
+    sess_pre = requests.Session()
+    sess_pre.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+    osm_pre = fetch_osm_map_landmarks(pts, sess_pre)
+    pts = verify_and_curve_flights(pts, osm_pre, curve_unrouted_ground=False)
     pts = maybe_interpolate_straight_lines(pts, merged_flag, yr)
     prep = prepare_timeline_render_data(pts)
     prep = maybe_review_and_edit_trips(prep, yr)
