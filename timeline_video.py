@@ -6,12 +6,15 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import wave
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import BytesIO
 
+import cv2
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
@@ -249,6 +252,28 @@ def load_timeline_points(selected_files):
                     })
         if isinstance(data, list) or "semanticSegments" in data:
             segs = data if isinstance(data, list) else data.get("semanticSegments", [])
+            tp_times = []
+            for seg in segs:
+                seg_dt_s = parse_time(seg.get("startTime"))
+                for tp in seg.get("timelinePath", []):
+                    dt = parse_time(tp.get("time"))
+                    if dt is None and seg_dt_s is not None and "durationMinutesOffsetFromStartTime" in tp:
+                        try:
+                            off_min = float(tp["durationMinutesOffsetFromStartTime"])
+                            dt = datetime.fromtimestamp(seg_dt_s.timestamp() + off_min * 60.0, tz=seg_dt_s.tzinfo)
+                        except Exception:
+                            dt = None
+                    if dt is not None:
+                        tp_times.append(dt.timestamp())
+            tp_times.sort()
+
+            def _has_tp_near(t_s, t_e):
+                if not tp_times:
+                    return False
+                import bisect
+                idx0 = bisect.bisect_left(tp_times, t_s - 60.0)
+                return idx0 < len(tp_times) and tp_times[idx0] <= (t_e + 60.0)
+
             for seg in segs:
                 if "visit" in seg:
                     cand = seg["visit"].get("topCandidate", {})
@@ -279,32 +304,29 @@ def load_timeline_points(selected_files):
                     dt_e = parse_time(seg.get("endTime"))
                     if act_type == "FLYING":
                         if p_start and p_end and dt_s and dt_e:
-                            if haversine_km(p_start[0], p_start[1], p_end[0], p_end[1]) > 25.0:
-                                s_pt = {
+                            if haversine_km(p_start[0], p_start[1], p_end[0], p_end[1]) > 60.0:
+                                all_pts.append({
                                     "ts": dt_s.timestamp(),
                                     "dt": dt_s,
                                     "lat": p_start[0],
                                     "lon": p_start[1],
                                     "place": "",
-                                    "mode": "flight",
+                                    "mode": "flight_candidate",
                                     "is_visit": True,
                                     "dwell_min": 30.0,
-                                }
-                                e_pt = {
+                                })
+                                all_pts.append({
                                     "ts": dt_e.timestamp(),
                                     "dt": dt_e,
                                     "lat": p_end[0],
                                     "lon": p_end[1],
                                     "place": "",
-                                    "mode": "flight",
+                                    "mode": "flight_candidate",
                                     "is_visit": True,
                                     "dwell_min": 30.0,
-                                }
-                                all_pts.append(s_pt)
-                                all_pts.extend(build_flight_arc(s_pt, e_pt))
-                                all_pts.append(e_pt)
+                                })
                                 flight_windows.append((dt_s.timestamp(), dt_e.timestamp()))
-                    elif p_start and p_end and dt_s and dt_e:
+                    elif p_start and p_end and dt_s and dt_e and not _has_tp_near(dt_s.timestamp(), dt_e.timestamp()):
                         all_pts.append({
                             "ts": dt_s.timestamp(),
                             "dt": dt_s,
@@ -369,19 +391,17 @@ def load_timeline_points(selected_files):
 
     all_pts.sort(key=lambda x: x["ts"])
 
-    # Drop raw GPS pings that fall inside an explicit FLYING window so they don't overwrite the curved flight arc
+    # Drop raw GPS pings & overlapping ground visits inside explicit FLYING windows so arcs stay contiguous
     if flight_windows:
-        filtered_pts = []
-        for p in all_pts:
-            if p.get("mode") != "flight" and any(s + 5.0 < p["ts"] < e - 5.0 for s, e in flight_windows):
-                continue
-            filtered_pts.append(p)
-        all_pts = filtered_pts
+        all_pts = [
+            p for p in all_pts
+            if p.get("mode") == "flight_candidate" or not any(s - 5.0 <= p["ts"] <= e + 5.0 for s, e in flight_windows)
+        ]
 
     deduped = [all_pts[0]]
     for p in all_pts[1:]:
         prev = deduped[-1]
-        if p.get("mode") == "flight" or p.get("is_visit"):
+        if p.get("mode") in ("flight", "flight_candidate") or p.get("is_visit"):
             deduped.append(p)
             continue
         dist = haversine_km(prev["lat"], prev["lon"], p["lat"], p["lon"])
@@ -390,27 +410,91 @@ def load_timeline_points(selected_files):
             continue
         if dist < 0.03:
             continue
-        if dist / dt_hr > 300 and dist < 250:
+        if dist / dt_hr > 320 and dist < 350:
             continue
         deduped.append(p)
 
-    # Curve any remaining long straight-line air/sea jumps (> 180 km at > 220 km/h) into flight arcs
-    with_flights = [deduped[0]]
-    for p in deduped[1:]:
-        prev = with_flights[-1]
-        d = haversine_km(prev["lat"], prev["lon"], p["lat"], p["lon"])
-        dt_hr = max((p["ts"] - prev["ts"]) / 3600.0, 1e-4)
-        if d > 180.0 and (d / dt_hr > 220.0 or d > 350.0) and p.get("mode") != "flight":
-            with_flights.extend(build_flight_arc(prev, p))
-            p = dict(p)
-            p["mode"] = "flight"
-        with_flights.append(p)
+    # Filter out single-point GPS bounce glitches (>35 km in <4 min that bounce right back)
+    cleaned = [deduped[0]]
+    for idx_d in range(1, len(deduped)):
+        p = deduped[idx_d]
+        prev = cleaned[-1]
+        if idx_d + 1 < len(deduped) and p.get("mode") not in ("flight", "flight_candidate"):
+            nxt = deduped[idx_d + 1]
+            d_in = haversine_km(prev["lat"], prev["lon"], p["lat"], p["lon"])
+            dt_min = max((p["ts"] - prev["ts"]) / 60.0, 0.01)
+            d_back = haversine_km(prev["lat"], prev["lon"], nxt["lat"], nxt["lon"])
+            if d_in > 35.0 and dt_min < 6.0 and d_back < 10.0:
+                continue
+        cleaned.append(p)
 
     if year_detected is None:
-        year_detected = with_flights[-1]["dt"].year
+        year_detected = cleaned[-1]["dt"].year
 
-    print(f"  Loaded {len(with_flights):,} points ({with_flights[0]['dt'].strftime('%b %d')} - {with_flights[-1]['dt'].strftime('%b %d, %Y')}).")
-    return with_flights, year_detected
+    print(f"  Loaded {len(cleaned):,} points ({cleaned[0]['dt'].strftime('%b %d')} - {cleaned[-1]['dt'].strftime('%b %d, %Y')}).")
+    return cleaned, year_detected
+
+
+def verify_and_curve_flights(points, osm_landmarks):
+    """
+    Airport-aware flight verification:
+    - A segment (or pre-curved flight block) is only kept/curved as a flight if BOTH endpoints are within
+      28 km of a real IATA airport (for 60-650 km) OR >= 650 km with airport evidence / >= 1200 km.
+    - Prevents false flights between cities without airports (e.g. Lahore -> Murree).
+    """
+    airports = [(lm["lat"], lm["lon"]) for lm in (osm_landmarks or []) if lm.get("is_airport")]
+
+    def _near_airport(pt, max_km):
+        pl = pt.get("place", "").lower()
+        if "airport" in pl or "aerodrome" in pl:
+            return True
+        return any(haversine_km(pt["lat"], pt["lon"], alat, alon) <= max_km for alat, alon in airports)
+
+    def _is_valid_flight_pair(p_start, p_end):
+        d = haversine_km(p_start["lat"], p_start["lon"], p_end["lat"], p_end["lon"])
+        if d < 60.0:
+            return False
+        both_airports = _near_airport(p_start, 28.0) and _near_airport(p_end, 28.0)
+        one_airport_long = d >= 650.0 and (_near_airport(p_start, 40.0) or _near_airport(p_end, 40.0))
+        return both_airports or one_airport_long or d >= 1200.0
+
+    # First handle contiguous pre-existing "flight" blocks (e.g. loaded from saved *_clean.json)
+    pts = [dict(p) for p in points]
+    i = 0
+    while i < len(pts):
+        if pts[i].get("mode") == "flight":
+            j = i
+            while j < len(pts) and pts[j].get("mode") == "flight":
+                j += 1
+            anchor_a = pts[max(0, i - 1)]
+            anchor_b = pts[j - 1]
+            if not _is_valid_flight_pair(anchor_a, anchor_b):
+                for k in range(i, j):
+                    pts[k]["mode"] = "ground"
+            i = j
+        else:
+            i += 1
+
+    out = [pts[0]]
+    for i in range(1, len(pts)):
+        prev = out[-1]
+        curr = dict(pts[i])
+        if curr.get("mode") == "flight":
+            out.append(curr)
+            continue
+        d = haversine_km(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+        is_cand = (curr.get("mode") == "flight_candidate" and prev.get("mode") == "flight_candidate")
+        if curr.get("mode") == "flight_candidate":
+            curr["mode"] = "ground"
+
+        if d >= 60.0 and (is_cand or d >= 180.0) and _is_valid_flight_pair(prev, curr):
+            prev_copy = dict(prev)
+            out[-1] = prev_copy
+            out.extend(build_flight_arc(prev_copy, curr))
+            curr["mode"] = "flight"
+        out.append(curr)
+
+    return out
 
 
 def fetch_osrm_road_route(p1, p2, session):
@@ -430,7 +514,7 @@ def fetch_osrm_road_route(p1, p2, session):
 def maybe_interpolate_straight_lines(points, was_merged, year):
     gaps = []
     for i in range(1, len(points)):
-        if points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
+        if points[i].get("mode") in ("flight", "flight_candidate") or points[i - 1].get("mode") in ("flight", "flight_candidate"):
             continue
         d = haversine_km(points[i - 1]["lat"], points[i - 1]["lon"], points[i]["lat"], points[i]["lon"])
         if d > GAP_THRESHOLD_KM:
@@ -461,7 +545,7 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
             done += 1
             print_progress(done, len(gaps), t0, prefix="Snapping roads ")
             straight_d = haversine_km(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
-            poly = fetch_osrm_road_route(prev, curr, session) if straight_d < 350.0 else None
+            poly = fetch_osrm_road_route(prev, curr, session) if straight_d < 500.0 else None
             time.sleep(0.25)
             if poly and len(poly) > 2:
                 snapped_count += 1
@@ -484,8 +568,6 @@ def maybe_interpolate_straight_lines(points, was_merged, year):
                         "is_visit": False,
                         "dwell_min": 0.0,
                     })
-            elif straight_d > 100.0:
-                routed.extend(build_flight_arc(prev, curr))
         routed.append(curr)
 
     print(f"\n  Snapped {snapped_count}/{len(gaps)} gaps to real roads -> {len(routed):,} total points.")
@@ -535,7 +617,7 @@ def fetch_osm_map_landmarks(points, session):
     w_lon = round(min(lons) - 0.18, 2)
     e_lon = round(max(lons) + 0.18, 2)
 
-    key = hashlib.md5(f"v2_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v3_{s_lat}_{w_lon}_{n_lat}_{e_lon}".encode()).hexdigest()[:10]
     cache_path = os.path.join(TILE_CACHE_DIR, f"osm_places_{key}.json")
 
     if os.path.exists(cache_path):
@@ -552,9 +634,9 @@ def fetch_osm_map_landmarks(points, session):
     [out:json][timeout:30];
     (
       node["place"~"{place_regex}"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
-      node["aeroway"="aerodrome"]["iata"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
+      nwr["aeroway"="aerodrome"]["iata"]["name"]({s_lat},{w_lon},{n_lat},{e_lon});
     );
-    out body;
+    out center;
     """
     landmarks = []
     try:
@@ -570,6 +652,10 @@ def fetch_osm_map_landmarks(points, session):
                 low = name.lower()
                 if low in seen_names:
                     continue
+                lat_v = el.get("lat") or (el.get("center") or {}).get("lat")
+                lon_v = el.get("lon") or (el.get("center") or {}).get("lon")
+                if lat_v is None or lon_v is None:
+                    continue
                 seen_names.add(low)
                 is_airport = bool(tags.get("aeroway") == "aerodrome")
                 ptype = "airport" if is_airport else tags.get("place", "suburb")
@@ -583,8 +669,8 @@ def fetch_osm_map_landmarks(points, session):
                     pop = max(pop, 250000)
                 landmarks.append({
                     "name": name,
-                    "lat": float(el["lat"]),
-                    "lon": float(el["lon"]),
+                    "lat": float(lat_v),
+                    "lon": float(lon_v),
                     "tier": tier,
                     "pop": pop,
                     "is_airport": is_airport,
@@ -704,7 +790,7 @@ def enrich_places_if_missing(points, osm_landmarks, session):
             if d < best_d:
                 best_d = d
                 best_name = c["name"]
-        if not best_name and major_osm:
+        if not best_name and major_osm and p.get("mode") != "flight":
             best_d = 12.0
             for lm in major_osm:
                 d = haversine_km(p["lat"], p["lon"], lm["lat"], lm["lon"])
@@ -790,7 +876,7 @@ def auto_detect_pins(points, max_pins=30):
     return pins
 
 
-BASE_POINTER_RATE = 34.0
+BASE_POINTER_RATE = 1.0  # Weights represent true seconds at calibrated screen-space speed
 
 
 def _smooth_bool_runs(flags, min_run=10):
@@ -811,195 +897,682 @@ def _smooth_bool_runs(flags, min_run=10):
     return out
 
 
-def compute_adaptive_weights(points, pin_hit_indices, montage_strength=1.0):
+def subdivide_long_ground_segments(points, max_step_km=4.0):
+    """Add intermediate checkpoints along sparse >4 km ground segments so zoom, camera, and place track smoothly en route."""
+    if len(points) < 2:
+        return points
+    out = [points[0]]
+    for i in range(1, len(points)):
+        prev = out[-1]
+        curr = points[i]
+        if curr.get("mode") != "flight" and prev.get("mode") != "flight":
+            d = haversine_km(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+            if d > max_step_km:
+                n_sub = min(40, int(math.ceil(d / max_step_km)))
+                for k in range(1, n_sub):
+                    frac = k / n_sub
+                    ts = prev["ts"] + frac * (curr["ts"] - prev["ts"])
+                    dt = datetime.fromtimestamp(ts, tz=prev["dt"].tzinfo)
+                    out.append({
+                        "ts": ts,
+                        "dt": dt,
+                        "lat": prev["lat"] + frac * (curr["lat"] - prev["lat"]),
+                        "lon": prev["lon"] + frac * (curr["lon"] - prev["lon"]),
+                        "place": prev["place"] if frac < 0.3 else (curr["place"] if frac > 0.7 else ""),
+                        "mode": "ground",
+                        "is_visit": False,
+                        "dwell_min": 0.0,
+                    })
+        out.append(curr)
+    return out
+
+
+def detect_hubs(points, radius_km=9.0, min_pts=30):
     """
-    Constant-pointer-speed pacing across ANY timeline length (1,000 km to 50,000+ km):
-    - Key routes (FOLLOW): pointer moves at the exact same calm, readable speed regardless of total length.
-    - When total 1x duration exceeds ~90s and montage_strength > 0:
-      Selects key representative routes (flights, major trips, first visits to distinct regions, pin arrivals)
-      to stay FOLLOW, while redundant/repeated/dense local routes become subtle background AUTO-PLOT batches
-      with a gentle, steady reveal budget over a locked city camera.
+    Detect major city Hubs (central point + steady zoomed-in city framing).
+    Inside a hub (<= 9 km from center), the camera stays steadily locked and zoomed in.
     """
     n = len(points)
-    seg_dists = [0.0] * n
-    bearings = [0.0] * n
-    turns = [0.0] * n
-    cum_km = [0.0] * n
+    if n == 0:
+        return [], [-1] * n, [999.0] * n
 
-    for i in range(1, n):
-        seg_dists[i] = haversine_km(
-            points[i - 1]["lat"], points[i - 1]["lon"],
-            points[i]["lat"], points[i]["lon"],
-        )
-        cum_km[i] = cum_km[i - 1] + seg_dists[i]
-        bearings[i] = bearing_deg(
-            points[i - 1]["lat"], points[i - 1]["lon"],
-            points[i]["lat"], points[i]["lon"],
-        )
-    for i in range(2, n):
-        turns[i] = turn_angle_deg(bearings[i - 1], bearings[i])
+    cells = defaultdict(list)
+    for i, p in enumerate(points):
+        c = (round(p["lat"] / 0.10), round(p["lon"] / 0.10))
+        cells[c].append(i)
 
-    # 1. Pure 1x pointer speed profile (identical for 1,000 km and 50,000 km)
-    raw_speed = [1.0] * n
-    local_spans = [0.0] * n
-    for i in range(1, n):
-        if points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
-            raw_speed[i] = 6.0
+    ranked_cells = sorted(cells.items(), key=lambda kv: len(kv[1]), reverse=True)
+    hubs = []
+    for _, idxs in ranked_cells:
+        if len(idxs) < max(12, min_pts // 2):
+            break
+        clat = float(np.mean([points[i]["lat"] for i in idxs]))
+        clon = float(np.mean([points[i]["lon"] for i in idxs]))
+        if any(haversine_km(clat, clon, h["lat"], h["lon"]) < radius_km * 2.2 for h in hubs):
             continue
-        lo, hi = max(1, i - 5), min(n, i + 6)
-        local_span_km = sum(seg_dists[lo:hi])
-        local_spans[i] = local_span_km
-        avg_turn = sum(turns[lo:hi]) / max(hi - lo, 1)
-        sharp_turn = turns[i]
+        members = [i for i, p in enumerate(points) if haversine_km(p["lat"], p["lon"], clat, clon) <= radius_km]
+        if len(members) < min_pts:
+            continue
+        hlat = float(np.mean([points[i]["lat"] for i in members]))
+        hlon = float(np.mean([points[i]["lon"] for i in members]))
+        lats_m = [points[i]["lat"] for i in members]
+        lons_m = [points[i]["lon"] for i in members]
+        sp_lat = max(max(lats_m) - min(lats_m), 0.05)
+        sp_lon = max(max(lons_m) - min(lons_m), 0.05)
+        # Zoomed IN nicely inside city hubs (11.6 - 12.6)
+        hub_z = min(12.6, max(11.6, math.log2(360.0 / (sp_lon * 2.1)), math.log2(180.0 / (sp_lat * 2.1)) - 0.1))
+        hubs.append({"id": len(hubs), "lat": hlat, "lon": hlon, "zoom": hub_z, "count": len(members)})
+        if len(hubs) >= 8:
+            break
 
-        turn_brake = 1.0 + 1.25 * min(1.0, sharp_turn / 50.0) + 0.55 * min(1.0, avg_turn / 35.0)
-        straightness = max(0.0, 1.0 - (avg_turn / 22.0))
-        stretch_factor = min(1.0, max(0.0, (local_span_km - 8.0) / 22.0))
-        highway_boost = 1.0 + 2.4 * ((straightness * stretch_factor) ** 1.7)
-        raw_speed[i] = highway_boost / turn_brake
+    hub_ids = [-1] * n
+    hub_dists = [999.0] * n
+    for i, p in enumerate(points):
+        best_d = 999.0
+        best_h = -1
+        for h in hubs:
+            d = haversine_km(p["lat"], p["lon"], h["lat"], h["lon"])
+            if d < best_d:
+                best_d = d
+                best_h = h["id"]
+        hub_dists[i] = best_d
+        if best_d <= radius_km:
+            hub_ids[i] = best_h
 
-    k = 10
-    padded = [raw_speed[0]] * k + raw_speed + [raw_speed[-1]] * k
-    smooth_speed = [sum(padded[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(n)]
+    i = 0
+    while i < n:
+        j = i
+        while j < n and hub_ids[j] == hub_ids[i]:
+            j += 1
+        if hub_ids[i] == -1 and (j - i) < 6 and i > 0 and j < n and hub_ids[i - 1] == hub_ids[j] and hub_ids[i - 1] >= 0:
+            for k in range(i, j):
+                hub_ids[k] = hub_ids[i - 1]
+        i = j
 
-    follow_seg_w = [0.0] * n
+    return hubs, hub_ids, hub_dists
+
+
+def _gaussian_smooth_1d(vals, sigma_samples):
+    """Zero-phase Gaussian low-pass filter using edge-clamped reflection padding."""
+    arr = np.asarray(vals, dtype=np.float64)
+    if len(arr) < 3 or sigma_samples <= 0.35:
+        return arr.copy()
+    rad = max(1, int(math.ceil(3.0 * sigma_samples)))
+    x = np.arange(-rad, rad + 1, dtype=np.float64)
+    ker = np.exp(-0.5 * (x / sigma_samples) ** 2)
+    ker /= ker.sum()
+    left = np.full(rad, arr[0], dtype=np.float64)
+    right = np.full(rad, arr[-1], dtype=np.float64)
+    padded = np.concatenate((left, arr, right))
+    return np.convolve(padded, ker, mode="valid")
+
+
+def compute_regime_zooms(points, hubs, hub_ids, z_off=0.0):
+    """
+    Macro chapter zoom levels used both for visual arc-length speed calibration and camera framing.
+    """
+    n = len(points)
+    if n == 0:
+        return []
+    reg_z = [11.6] * n
+    i = 0
+    while i < n:
+        is_fly = points[i].get("mode") == "flight"
+        hid = hub_ids[i] if i < len(hub_ids) else -1
+        j = i
+        while j < n and (points[j].get("mode") == "flight") == is_fly and (is_fly or (hub_ids[j] if j < len(hub_ids) else -1) == hid):
+            j += 1
+        if is_fly:
+            lats = [points[k]["lat"] for k in range(max(0, i - 1), min(n, j + 1))]
+            lons = [points[k]["lon"] for k in range(max(0, i - 1), min(n, j + 1))]
+            sp_lat = max(max(lats) - min(lats), 0.8)
+            sp_lon = max(max(lons) - min(lons), 0.8)
+            fit_fz = min(7.8, max(5.6, math.log2((1080.0 / 256.0) * 360.0 / (sp_lon * 2.2)), math.log2((1920.0 / 256.0) * 180.0 / (sp_lat * 2.4))))
+            z = fit_fz + min(0.25, z_off * 0.20)
+        elif hid >= 0 and hid < len(hubs):
+            z = min(12.2, hubs[hid]["zoom"] + z_off * 0.40)
+        else:
+            i0 = max(0, i - 1)
+            j0 = min(n - 1, j)
+            lats = [points[k]["lat"] for k in range(i0, j0 + 1)]
+            lons = [points[k]["lon"] for k in range(i0, j0 + 1)]
+            sp_lat = max(max(lats) - min(lats), 0.20)
+            sp_lon = max(max(lons) - min(lons), 0.20)
+            fit_z = min(
+                10.2,
+                max(
+                    8.4,
+                    math.log2((1080.0 / 256.0) * 360.0 / (sp_lon * 2.4)),
+                    math.log2((1920.0 / 256.0) * 180.0 / (sp_lat * 2.6)),
+                ),
+            )
+            z = fit_z + z_off * 0.28
+        z = max(5.2, min(12.6, z))
+        for k in range(i, j):
+            reg_z[k] = z
+        i = j
+    return _gaussian_smooth_1d(reg_z, 3.0).tolist()
+
+
+def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=1.0):
+    """
+    Partition a timeline into:
+      - FOLLOW (Hero Track segments where the car/airplane moves smoothly)
+      - AUTO-PLOT (closed return loops B -> ... -> B with gap <= 8.5 km that bloom gently in the background)
+    Guarantees active-month preservation and zero city-to-city pointer teleports.
+    """
+    n = len(points)
+    regime_z = compute_regime_zooms(points, hubs, hub_ids, z_off=0.0)
+    follow_sec = [0.0] * n
     for i in range(1, n):
-        d = seg_dists[i]
-        base_w = (d ** 0.65) + min(0.05, 0.015 + d * 0.4)
-        seg_w = base_w / max(0.38, smooth_speed[i])
-        beat_bonus = 1.8 if i in pin_hit_indices else 0.0
-        follow_seg_w[i] = seg_w + beat_bonus
-
-    total_scenic_w = sum(follow_seg_w)
-    auto_plot = [False] * n
-
-    # 2. If short/medium timeline (<= ~92s at 1x) or Full Scenic mode: FOLLOW 100% of routes
-    if montage_strength <= 0.0 or (total_scenic_w / BASE_POINTER_RATE) <= 92.0:
-        # Honor any explicit user AUTO-PLOT overrides if present
-        for i in range(1, n):
-            if points[i].get("auto_plot_override") is True:
-                auto_plot[i] = True
-    else:
-        # Large timeline: keep key representative routes at true 1x pointer pace,
-        # and convert excess/repeated routes into subtle background AUTO-PLOT batches.
-        target_follow_w = 2250.0 if montage_strength >= 0.9 else 3600.0
-        near_pin = set()
-        for pi in pin_hit_indices:
-            for off in range(-8, 9):
-                if 0 <= pi + off < n:
-                    near_pin.add(pi + off)
-
-        best_auto = None
-        for cell_deg in (0.025, 0.045, 0.08, 0.14, 0.22, 0.35, 0.55):
-            seen_cells = set()
-            is_follow = [False] * n
-            for i in range(1, n):
-                override = points[i].get("auto_plot_override")
-                if override is True:
-                    is_follow[i] = False
-                    continue
-                if override is False or points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
-                    is_follow[i] = True
-                    continue
-                if i in near_pin or seg_dists[i] > 45.0 or local_spans[i] > 65.0:
-                    is_follow[i] = True
-                    continue
-                cell = (round(points[i]["lat"] / cell_deg), round(points[i]["lon"] / cell_deg))
-                if cell not in seen_cells:
-                    seen_cells.add(cell)
-                    for off in range(-6, 7):
-                        if 1 <= i + off < n:
-                            is_follow[i + off] = True
-
-            is_follow = _smooth_bool_runs(is_follow, min_run=10)
-            fw = sum(follow_seg_w[i] for i in range(1, n) if is_follow[i])
-            best_auto = [not f for f in is_follow]
-            if fw <= target_follow_w:
-                break
-
-        # Safety cap if even 0.55 deg grid exceeds target_follow_w:
-        # trim longest local follow stretches while ALWAYS preserving flights, highways (>3.5km), & pin hits.
-        fw = sum(follow_seg_w[i] for i in range(1, n) if not best_auto[i])
-        if fw > target_follow_w * 1.25:
-            keep_prob = (target_follow_w * 1.1) / max(fw, 1.0)
-            budget_acc = 0.0
-            for i in range(1, n):
-                if best_auto[i]:
-                    continue
-                if (
-                    points[i].get("mode") == "flight"
-                    or i in near_pin
-                    or seg_dists[i] > 45.0
-                    or local_spans[i] > 65.0
-                    or points[i].get("auto_plot_override") is False
-                ):
-                    continue
-                budget_acc += keep_prob
-                if budget_acc >= 1.0:
-                    budget_acc -= 1.0
-                else:
-                    best_auto[i] = True
-            best_auto = [not f for f in _smooth_bool_runs([not a for a in best_auto], min_run=8)]
-
-        # Ensure no AUTO-PLOT batch spans > ~0.40 deg (~45 km) across multiple cities;
-        # keep inter-city transit legs as FOLLOW so the camera glides smoothly between cities.
-        i = 1
-        while i < n:
-            if best_auto[i]:
-                j = i
-                min_la = max_la = points[i]["lat"]
-                min_lo = max_lo = points[i]["lon"]
-                while j < n and best_auto[j]:
-                    min_la = min(min_la, points[j]["lat"])
-                    max_la = max(max_la, points[j]["lat"])
-                    min_lo = min(min_lo, points[j]["lon"])
-                    max_lo = max(max_lo, points[j]["lon"])
-                    if (max_la - min_la) > 0.40 or (max_lo - min_lo) > 0.40:
-                        # Mark the transit exit from the city as FOLLOW so camera moves with it
-                        for k_t in range(max(i, j - 6), min(n, j + 6)):
-                            best_auto[k_t] = False
-                        break
-                    j += 1
-                i = max(i + 1, j)
+        z = regime_z[i]
+        wx1, wy1 = latlon_to_world(points[i - 1]["lat"], points[i - 1]["lon"], z)
+        wx2, wy2 = latlon_to_world(points[i]["lat"], points[i]["lon"], z)
+        px_d = math.hypot(wx2 - wx1, wy2 - wy1)
+        if points[i].get("mode") == "flight" or points[i - 1].get("mode") == "flight":
+            spd_px = 215.0
+        else:
+            dh = hub_dists[i]
+            if dh <= 9.0:
+                spd_px = 108.0
             else:
-                i += 1
+                ramp = min(1.0, (dh - 9.0) / 17.0)
+                ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+                spd_px = 108.0 + 54.0 * ramp
+        dt_s = px_d / spd_px
+        if px_d > 0.25:
+            dt_s = max(0.004, dt_s)
+        follow_sec[i] = dt_s
 
-        auto_plot = best_auto
+    total_scenic_s = sum(follow_sec)
+    if montage_strength <= 0.0 or total_scenic_s <= 68.0:
+        auto_plot = [bool(points[i].get("auto_plot_override") is True) for i in range(n)]
+        auto_plot[0] = False
+        return auto_plot, follow_sec
 
-    # 3. Assign gentle, uniform reveal weights to AUTO-PLOT batches so they never blast or stall
-    batches = []
+    is_reel = montage_strength >= 0.9
+    target_hero_s = 46.0 if is_reel else 74.0
+
+    month_keys = [(p["dt"].year, p["dt"].month) for p in points]
+    month_orig_s = defaultdict(float)
+    for i in range(1, n):
+        month_orig_s[month_keys[i]] += follow_sec[i]
+    month_rem_s = dict(month_orig_s)
+    min_month_keep = {
+        m: min(s * 0.25, 0.95 if is_reel else 1.8)
+        for m, s in month_orig_s.items()
+        if s >= 1.5
+    }
+
+    near_pin = set()
+    for pi in pin_hit_indices:
+        for off in range(-4, 5):
+            if 0 <= pi + off < n:
+                near_pin.add(pi + off)
+
+    seen_012 = {}
+    is_new_area = [False] * n
+    for i, p in enumerate(points):
+        c = (round(p["lat"] / 0.12), round(p["lon"] / 0.12))
+        if c not in seen_012:
+            seen_012[c] = i
+            is_new_area[i] = True
+
+    loop_specs = (
+        [(0.035, 3.5, 160.0), (0.065, 8.0, 420.0), (0.10, 18.0, 950.0), (0.14, 30.0, 1600.0)]
+        if is_reel else
+        [(0.035, 3.5, 140.0), (0.065, 7.0, 320.0), (0.10, 15.0, 720.0)]
+    )
+    cands = []
+    seen_pair = set()
+    for node_deg, max_days, max_km in loop_specs:
+        nodes = [(round(p["lat"] / node_deg), round(p["lon"] / node_deg)) for p in points]
+        recent_visits = defaultdict(list)
+        for i in range(1, n):
+            if points[i].get("mode") == "flight":
+                recent_visits.clear()
+                continue
+            nd = nodes[i]
+            for prev_i in recent_visits[nd][-3:]:
+                gap_km = haversine_km(points[prev_i]["lat"], points[prev_i]["lon"], points[i]["lat"], points[i]["lon"])
+                days = (points[i]["ts"] - points[prev_i]["ts"]) / 86400.0
+                km = cum_km[i] - cum_km[prev_i]
+                if (i - prev_i) >= 4 and gap_km <= 8.5 and days <= max_days and 3.0 <= km <= max_km:
+                    pair = (prev_i + 1, i)
+                    if pair not in seen_pair and not any(points[k].get("mode") == "flight" for k in range(prev_i + 1, i + 1)):
+                        seen_pair.add(pair)
+                        save_s = sum(follow_sec[k] for k in range(prev_i + 1, i + 1))
+                        if save_s >= 0.15:
+                            new_cnt = sum(1 for k in range(prev_i + 1, i + 1) if is_new_area[k] and hub_dists[k] > 20.0)
+                            pin_cnt = sum(1 for k in range(prev_i + 1, i + 1) if k in near_pin)
+                            hub_frac = sum(1 for k in range(prev_i + 1, i + 1) if hub_dists[k] <= 12.0) / max(1, i - prev_i)
+                            novelty = new_cnt * 60.0 + pin_cnt * 25.0 + days * 2.0 + gap_km * 1.2 - hub_frac * 15.0
+                            score = novelty / max(save_s, 0.2)
+                            cands.append((score, prev_i + 1, i))
+            recent_visits[nd].append(i)
+            if len(recent_visits[nd]) > 3:
+                recent_visits[nd].pop(0)
+
+    cands.sort(key=lambda x: x[0])
+
+    is_follow = [True] * n
+    cur_fs = total_scenic_s
+    for _, bi, bj in cands:
+        if cur_fs <= target_hero_s:
+            break
+        gain_s = 0.0
+        m_delta = defaultdict(float)
+        for k in range(bi, bj + 1):
+            if is_follow[k]:
+                if points[k].get("auto_plot_override") is False:
+                    continue
+                gain_s += follow_sec[k]
+                m_delta[month_keys[k]] += follow_sec[k]
+        if gain_s < 0.2:
+            continue
+        if any(month_rem_s[m] - dm < min_month_keep.get(m, 0.0) for m, dm in m_delta.items()):
+            continue
+
+        left = bi
+        while left > 1 and not is_follow[left - 1]:
+            left -= 1
+        right = bj
+        while right < n - 1 and not is_follow[right + 1]:
+            right += 1
+        if haversine_km(points[left - 1]["lat"], points[left - 1]["lon"], points[right]["lat"], points[right]["lon"]) > 8.5:
+            continue
+
+        for k in range(bi, bj + 1):
+            if is_follow[k] and points[k].get("auto_plot_override") is not False:
+                is_follow[k] = False
+                cur_fs -= follow_sec[k]
+                month_rem_s[month_keys[k]] -= follow_sec[k]
+
+    for k in range(1, n):
+        ov = points[k].get("auto_plot_override")
+        if ov is True:
+            is_follow[k] = False
+        elif ov is False:
+            is_follow[k] = True
+
+    ai = 1
+    while ai < n:
+        if not is_follow[ai]:
+            aj = ai
+            while aj < n and not is_follow[aj]:
+                aj += 1
+            if (aj - ai) < 4 and not any(points[k].get("auto_plot_override") is True for k in range(ai, aj)):
+                for k in range(ai, aj):
+                    is_follow[k] = True
+            else:
+                end_pt_i = min(aj - 1, n - 1)
+                if not any(points[k].get("auto_plot_override") is True for k in range(ai, aj)):
+                    if haversine_km(points[ai - 1]["lat"], points[ai - 1]["lon"], points[end_pt_i]["lat"], points[end_pt_i]["lon"]) > 9.5:
+                        for k in range(ai, aj):
+                            is_follow[k] = True
+            ai = aj
+        else:
+            ai += 1
+
+    auto_plot = [not f for f in is_follow]
+    auto_plot[0] = False
+    return auto_plot, follow_sec
+
+
+def _smooth_ground_run(run_pts):
+    """Prune <120m GPS micro-jitter while preserving turns/bridges/stays, then apply 1 gentle Chaikin pass."""
+    if len(run_pts) <= 3:
+        return [dict(p) for p in run_pts]
+
+    # Step 1: drop tiny sub-60m redundant samples unless carrying a visit/anchor tag
+    dedup = [dict(run_pts[0])]
+    for i in range(1, len(run_pts) - 1):
+        p = run_pts[i]
+        if p.get("is_visit") or p.get("_pin_lock") or p.get("_loop_anchor"):
+            dedup.append(dict(p))
+            continue
+        if haversine_km(dedup[-1]["lat"], dedup[-1]["lon"], p["lat"], p["lon"]) >= 0.08:
+            dedup.append(dict(p))
+    dedup.append(dict(run_pts[-1]))
+
+    if len(dedup) <= 3:
+        return dedup
+
+    # Step 2: perpendicular deviation filter (<0.11 km wobble) keeping turns > 32 deg & anchors
+    pruned = [dedup[0]]
+    for i in range(1, len(dedup) - 1):
+        prev = pruned[-1]
+        cur = dedup[i]
+        nxt = dedup[i + 1]
+        if cur.get("is_visit") or cur.get("_pin_lock") or cur.get("_loop_anchor"):
+            pruned.append(cur)
+            continue
+        d1 = haversine_km(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
+        d2 = haversine_km(cur["lat"], cur["lon"], nxt["lat"], nxt["lon"])
+        if d1 > 2.2 or d2 > 2.2:
+            pruned.append(cur)
+            continue
+        b1 = bearing_deg(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
+        b2 = bearing_deg(cur["lat"], cur["lon"], nxt["lat"], nxt["lon"])
+        if turn_angle_deg(b1, b2) >= 32.0:
+            pruned.append(cur)
+            continue
+        # Perpendicular height from cur to chord prev->nxt in km
+        ax, ay = cur["lon"] - prev["lon"], cur["lat"] - prev["lat"]
+        bx, by = nxt["lon"] - prev["lon"], nxt["lat"] - prev["lat"]
+        blen = math.hypot(bx, by)
+        if blen < 1e-8:
+            continue
+        perp_deg = abs(ax * by - ay * bx) / blen
+        if perp_deg * 111.0 >= 0.11:
+            pruned.append(cur)
+    pruned.append(dedup[-1])
+
+    if len(pruned) <= 3:
+        return pruned
+
+    # Step 3: 1 gentle corner-smoothing Chaikin pass on close vertices (<3.5 km) so curves flow cleanly
+    out = [pruned[0]]
+    for i in range(1, len(pruned) - 1):
+        a = pruned[i - 1]
+        b = pruned[i]
+        c = pruned[i + 1]
+        d_ab = haversine_km(a["lat"], a["lon"], b["lat"], b["lon"])
+        d_bc = haversine_km(b["lat"], b["lon"], c["lat"], c["lon"])
+        if d_ab < 3.5 and d_bc < 3.5 and not b.get("_pin_lock") and not b.get("_loop_anchor"):
+            q1 = dict(b)
+            q1["lat"] = 0.75 * b["lat"] + 0.25 * a["lat"]
+            q1["lon"] = 0.75 * b["lon"] + 0.25 * a["lon"]
+            q1["ts"] = 0.75 * b["ts"] + 0.25 * a["ts"]
+            q1["dt"] = datetime.fromtimestamp(q1["ts"], tz=b["dt"].tzinfo)
+            q2 = dict(b)
+            q2["lat"] = 0.75 * b["lat"] + 0.25 * c["lat"]
+            q2["lon"] = 0.75 * b["lon"] + 0.25 * c["lon"]
+            q2["ts"] = 0.75 * b["ts"] + 0.25 * c["ts"]
+            q2["dt"] = datetime.fromtimestamp(q2["ts"], tz=b["dt"].tzinfo)
+            out.append(q1)
+            out.append(q2)
+        else:
+            out.append(b)
+    out.append(pruned[-1])
+    return out
+
+
+def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_hero_s=None):
+    """
+    Cleanly decouple Hero Track (smooth continuous Car & Airplane path) from Track 2 (bg_loops).
+    - Skipped AUTO-PLOT loops are completely removed from Hero so the Car NEVER races through them.
+    - Each extracted loop stores world coords + reveal anchor onto Hero playback time so it gently
+      draws & fades in the background in lockstep with the journey.
+    """
+    n = len(points)
+    pin_pts = [(info["hit_idx"], pl_key) for pl_key, info in pins.items()]
+    pin_by_idx = {hi: pl_key for hi, pl_key in pin_pts}
+
+    # Build Hero raw points + capture extracted AUTO-PLOT loops
+    hero_raw = [dict(points[0])]
+    hero_raw[0]["_orig_idx"] = 0
+    bg_loops = []
+
     i = 1
     while i < n:
         if auto_plot[i]:
             j = i
-            b_km = 0.0
             while j < n and auto_plot[j]:
-                b_km += seg_dists[j]
                 j += 1
-            batches.append((i, j, b_km))
-            i = j
+            # Extract polyline from anchor i-1 through j-1 (closed loop gap <= 9.5 km back to bridge target)
+            anchor_idx = len(hero_raw) - 1
+            hero_raw[anchor_idx]["_loop_anchor"] = True
+            loop_pts = [points[i - 1]]
+            loop_km = 0.0
+            for k in range(i, j):
+                loop_km += seg_dists[k]
+                # Lightly downsample ultra-dense <0.12km vertices inside bg loops for crisp fast drawing
+                if k == j - 1 or haversine_km(loop_pts[-1]["lat"], loop_pts[-1]["lon"], points[k]["lat"], points[k]["lon"]) >= 0.12:
+                    loop_pts.append(points[k])
+
+            # Compute zoom0 world coords once for C++ drawing
+            if len(loop_pts) >= 2 and loop_km > 0.2:
+                lats_l = np.clip(np.array([p["lat"] for p in loop_pts], dtype=np.float64), -85.0511, 85.0511)
+                lons_l = np.array([p["lon"] for p in loop_pts], dtype=np.float64)
+                wx0_l = (lons_l + 180.0) / 360.0 * 256.0
+                lr_l = np.radians(lats_l)
+                wy0_l = (1.0 - np.log(np.tan(lr_l) + 1.0 / np.cos(lr_l)) / math.pi) / 2.0 * 256.0
+                bg_loops.append({
+                    "wx0": wx0_l,
+                    "wy0": wy0_l,
+                    "km": loop_km,
+                    "month": points[i]["dt"].month - 1,
+                    "anchor_raw_idx": anchor_idx,
+                    "orig_i0": i,
+                    "orig_i1": j - 1,
+                    "t0": points[i]["ts"],
+                    "t1": points[j - 1]["ts"],
+                })
+
+            # Bridge seamlessly across <= 9.5 km closed loop gap if > 1.2 km so Hero stays physically continuous
+            if j < n:
+                p_from = hero_raw[-1]
+                p_to = points[j]
+                gap = haversine_km(p_from["lat"], p_from["lon"], p_to["lat"], p_to["lon"])
+                if gap > 1.2:
+                    n_br = min(8, int(math.ceil(gap / 1.2)))
+                    for bstep in range(1, n_br):
+                        fr = bstep / n_br
+                        bts = p_from["ts"] + fr * (p_to["ts"] - p_from["ts"])
+                        hero_raw.append({
+                            "ts": bts,
+                            "dt": datetime.fromtimestamp(bts, tz=p_to["dt"].tzinfo),
+                            "lat": p_from["lat"] + fr * (p_to["lat"] - p_from["lat"]),
+                            "lon": p_from["lon"] + fr * (p_to["lon"] - p_from["lon"]),
+                            "place": p_from.get("place", "") if fr < 0.5 else p_to.get("place", ""),
+                            "mode": "ground",
+                            "is_visit": False,
+                            "dwell_min": 0.0,
+                            "_orig_idx": j,
+                        })
+                nxt_p = dict(p_to)
+                nxt_p["_orig_idx"] = j
+                if j in pin_by_idx:
+                    nxt_p["_pin_lock"] = pin_by_idx[j]
+                hero_raw.append(nxt_p)
+            i = j + 1 if j < n else j
         else:
+            cp = dict(points[i])
+            cp["_orig_idx"] = i
+            if i in pin_by_idx:
+                cp["_pin_lock"] = pin_by_idx[i]
+            hero_raw.append(cp)
             i += 1
 
-    batch_weights = {}
-    if batches:
-        target_total_auto_w = 720.0 if montage_strength >= 0.9 else 950.0  # ~21s / ~28s total auto-plot
-        raw_scores = [math.sqrt(max(1.0, b_km + (j - i) * 0.25)) for i, j, b_km in batches]
-        sum_scores = max(sum(raw_scores), 1e-6)
-        scale = min(1.0, target_total_auto_w / sum_scores) if sum_scores > target_total_auto_w else 1.0
-        # Ensure each batch gets at least ~0.55s (18w) and at most ~2.6s (90w)
-        for (bi, bj, _), rscore in zip(batches, raw_scores):
-            bw = max(18.0, min(90.0, rscore * scale * (target_total_auto_w / max(sum_scores * scale, 1e-6) if sum_scores > target_total_auto_w else 1.0)))
-            cnt = max(1, bj - bi)
-            per_pt = bw / cnt
-            for k_idx in range(bi, bj):
-                batch_weights[k_idx] = per_pt
+    # Smooth contiguous ground runs while leaving curved flight arcs intact
+    smoothed = []
+    ri = 0
+    while ri < len(hero_raw):
+        is_fly = (hero_raw[ri].get("mode") == "flight")
+        rj = ri
+        while rj < len(hero_raw) and (hero_raw[rj].get("mode") == "flight") == is_fly:
+            rj += 1
+        chunk = hero_raw[ri:rj]
+        if is_fly:
+            smoothed.extend(dict(p) for p in chunk)
+        else:
+            smoothed.extend(_smooth_ground_run(chunk))
+        ri = rj
 
+    # Dense uniform road subdivision (< 3.0 km steps) + strictly monotonic timestamps
+    hero_pts = subdivide_long_ground_segments(smoothed, max_step_km=3.0)
+    for k in range(1, len(hero_pts)):
+        if hero_pts[k]["ts"] < hero_pts[k - 1]["ts"]:
+            hero_pts[k]["ts"] = hero_pts[k - 1]["ts"]
+            hero_pts[k]["dt"] = hero_pts[k - 1]["dt"]
+
+    nh = len(hero_pts)
+    h_seg_dists = [0.0] * nh
+    h_cum_km = [0.0] * nh
+    for k in range(1, nh):
+        h_seg_dists[k] = haversine_km(hero_pts[k - 1]["lat"], hero_pts[k - 1]["lon"], hero_pts[k]["lat"], hero_pts[k]["lon"])
+        h_cum_km[k] = h_cum_km[k - 1] + h_seg_dists[k]
+
+    # Normalize bg loop displayed distance so Hero + AUTO-PLOT sum cleanly to raw total_km
+    raw_bg_sum = sum(lp["km"] for lp in bg_loops)
+    if raw_bg_sum > 1e-6:
+        rem_km = max(0.0, cum_km[-1] - h_cum_km[-1])
+        bg_sc = rem_km / raw_bg_sum
+        for lp in bg_loops:
+            lp["km"] *= bg_sc
+
+    # Map Hero points to Hubs + 2-pass visual-zoom-calibrated smooth speed (zero speed spikes!)
+    h_hub_ids = [-1] * nh
+    h_hub_dists = [999.0] * nh
+    for k, p in enumerate(hero_pts):
+        bd, bh = 999.0, -1
+        for h in hubs:
+            dh = haversine_km(p["lat"], p["lon"], h["lat"], h["lon"])
+            if dh < bd:
+                bd, bh = dh, h["id"]
+        h_hub_dists[k] = bd
+        if bd <= 10.5:
+            h_hub_ids[k] = bh
+
+    h_reg_z = compute_regime_zooms(hero_pts, hubs, h_hub_ids, z_off=0.0)
+    raw_spd = np.zeros(nh, dtype=np.float64)
+    raw_spd[0] = 142.0
+    for k in range(1, nh):
+        if hero_pts[k].get("mode") == "flight" or hero_pts[k - 1].get("mode") == "flight":
+            raw_spd[k] = 240.0
+        else:
+            dh = h_hub_dists[k]
+            if dh <= 10.0:
+                raw_spd[k] = 142.0
+            else:
+                ramp = min(1.0, (dh - 10.0) / 18.0)
+                ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+                raw_spd[k] = 142.0 + 63.0 * ramp
+
+    spd_smooth = _gaussian_smooth_1d(raw_spd, 6.0)
+    # Initial time estimate using smoothed regime zoom so pass 2 measures actual rendered cam_zoom
+    init_zoom = _gaussian_smooth_1d(h_reg_z, 12.0)
+    hero_dt_sec = [0.0] * nh
+    for k in range(1, nh):
+        z = float(init_zoom[k])
+        wx1, wy1 = latlon_to_world(hero_pts[k - 1]["lat"], hero_pts[k - 1]["lon"], z)
+        wx2, wy2 = latlon_to_world(hero_pts[k]["lat"], hero_pts[k]["lon"], z)
+        px_d = math.hypot(wx2 - wx1, wy2 - wy1)
+        if px_d > 0.2:
+            hero_dt_sec[k] = max(0.004, px_d / max(spd_smooth[k], 85.0))
+
+    raw_tot_s = sum(hero_dt_sec)
+    if target_hero_s is not None and raw_tot_s > target_hero_s * 1.05:
+        sc = min(1.42, raw_tot_s / max(target_hero_s, 1.0))
+        for k in range(1, nh):
+            if hero_pts[k].get("mode") != "flight":
+                hero_dt_sec[k] /= sc
+
+    hero_weights = [0.0] * nh
+    for k in range(1, nh):
+        hero_weights[k] = hero_weights[k - 1] + hero_dt_sec[k]
+
+    # Pass 2: Equalize segment dt against the REAL sliding-window smoothed camera zoom so dot_px_s NEVER spikes!
+    if nh >= 4 and hero_weights[-1] > 0.5:
+        fps_est = 30
+        n_est = max(60, int(round(hero_weights[-1] * fps_est)))
+        est_cam = precompute_drone_camera(
+            hero_pts, hero_weights, hubs, 0.0, 0.0, n_est, n_est, 1, 0.0, 0.0, 7.0, fps_est, 1080, 1920
+        )
+        seg_w_mids = np.array([0.5 * (hero_weights[k - 1] + hero_weights[k]) for k in range(1, nh)], dtype=np.float64)
+        cam_zoom_at_seg = np.interp(seg_w_mids, est_cam["h_w"], est_cam["cam_zoom"])
+        for k in range(1, nh):
+            z = float(cam_zoom_at_seg[k - 1])
+            wx1, wy1 = latlon_to_world(hero_pts[k - 1]["lat"], hero_pts[k - 1]["lon"], z)
+            wx2, wy2 = latlon_to_world(hero_pts[k]["lat"], hero_pts[k]["lon"], z)
+            px_actual = math.hypot(wx2 - wx1, wy2 - wy1)
+            if px_actual > 0.25:
+                hero_dt_sec[k] = max(0.004, px_actual / min(240.0, max(120.0, float(spd_smooth[k]))))
+        if target_hero_s is not None and sum(hero_dt_sec) > target_hero_s * 1.05:
+            sc2 = min(1.42, sum(hero_dt_sec) / max(target_hero_s, 1.0))
+            for k in range(1, nh):
+                if hero_pts[k].get("mode") != "flight":
+                    hero_dt_sec[k] /= sc2
+        hero_weights = [0.0] * nh
+        for k in range(1, nh):
+            hero_weights[k] = hero_weights[k - 1] + hero_dt_sec[k]
+    elif nh >= 2 and hero_weights[-1] <= 0.0:
+        hero_weights = [float(k) for k in range(nh)]
+    total_w = max(hero_weights[-1], 1e-6)
+
+    # Assign each bg_loop to nearest Hero anchor by timestamp
+    hero_ts_arr = np.array([p["ts"] for p in hero_pts], dtype=np.float64)
+    for lp in bg_loops:
+        mid_ts = 0.5 * (lp["t0"] + lp["t1"])
+        hi = int(np.searchsorted(hero_ts_arr, mid_ts, side="left"))
+        hi = max(0, min(nh - 1, hi))
+        lp["anchor_w"] = hero_weights[hi]
+
+    # Stagger concurrent loops gently so nearby clusters bloom gracefully & finish inside main_frames
+    bg_loops.sort(key=lambda lp: (lp["anchor_w"], lp["t0"]))
+    last_w = -999.0
+    for lp in bg_loops:
+        dur = max(0.60, min(1.10, 0.50 + 0.08 * math.sqrt(lp["km"])))
+        max_rw = max(0.0, total_w - dur)
+        rw = lp["anchor_w"] - dur * 0.25
+        if rw - last_w < 0.12:
+            rw = min(max_rw, last_w + 0.12)
+        rw = max(0.0, min(max_rw, rw))
+        lp["reveal_w"] = rw
+        lp["reveal_dur"] = dur
+        last_w = rw
+    bg_loops.sort(key=lambda lp: lp["reveal_w"])
+
+    # Resolve pin trigger weights across BOTH Hero Track and Background Loops
+    pin_hit_w = {}
+    for pl_key, info in pins.items():
+        oi = info["hit_idx"]
+        # First check if a bg_loop contains oi
+        matched_lp = next((lp for lp in bg_loops if lp["orig_i0"] <= oi <= lp["orig_i1"]), None)
+        if matched_lp is not None:
+            span = max(1, matched_lp["orig_i1"] - matched_lp["orig_i0"])
+            frac = (oi - matched_lp["orig_i0"]) / span
+            pin_hit_w[pl_key] = matched_lp["reveal_w"] + frac * matched_lp["reveal_dur"]
+        else:
+            # Find nearest Hero point by spatial proximity after first occurrence ts
+            pts_o = points[oi]
+            best_k = min(
+                range(nh),
+                key=lambda k: haversine_km(hero_pts[k]["lat"], hero_pts[k]["lon"], pts_o["lat"], pts_o["lon"])
+                + abs(hero_pts[k]["ts"] - pts_o["ts"]) * 1e-6,
+            )
+            pin_hit_w[pl_key] = hero_weights[best_k]
+
+    return {
+        "hero_pts": hero_pts,
+        "hero_seg_dists": h_seg_dists,
+        "hero_cum_km": h_cum_km,
+        "hero_weights": hero_weights,
+        "hero_hub_ids": h_hub_ids,
+        "bg_loops": bg_loops,
+        "pin_hit_w": pin_hit_w,
+        "total_km": cum_km[-1],
+    }
+
+
+def compute_adaptive_weights(points, pin_hit_indices, montage_strength=1.0, hubs=None, hub_ids=None, hub_dists=None):
+    """Compute AUTO-PLOT partition and corresponding Hero Track duration weights."""
+    n = len(points)
+    seg_dists = [0.0] * n
+    cum_km = [0.0] * n
+    for i in range(1, n):
+        seg_dists[i] = haversine_km(points[i - 1]["lat"], points[i - 1]["lon"], points[i]["lat"], points[i]["lon"])
+        cum_km[i] = cum_km[i - 1] + seg_dists[i]
+    if hubs is None or hub_ids is None or hub_dists is None:
+        hubs, hub_ids, hub_dists = detect_hubs(points, radius_km=9.0)
+
+    auto_plot, follow_sec = _select_auto_plot_loops(
+        points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=montage_strength
+    )
     weights = [0.0] * n
     for i in range(1, n):
-        seg_w = batch_weights[i] if auto_plot[i] else follow_seg_w[i]
-        weights[i] = weights[i - 1] + seg_w
-
+        weights[i] = weights[i - 1] + (0.0 if auto_plot[i] else follow_sec[i])
     return seg_dists, cum_km, weights, auto_plot
 
 
@@ -1166,19 +1739,31 @@ def latlon_to_world(lat, lon, zoom):
     return x, y
 
 
+_TILE_RAM_CACHE = {}
+_TILE_RAM_LOCK = threading.Lock()
+_TILE_RAM_MAX = 2048
+_CANVAS_CACHE = {"key": None, "arr": None}
+
+
 def fetch_composite_tile(z, x, y, session, show_labels):
-    os.makedirs(TILE_CACHE_DIR, exist_ok=True)
     n = 2 ** z
     x = x % n
     if y < 0 or y >= n:
-        return Image.new("RGB", (256, 256), (12, 16, 22))
+        return np.full((256, 256, 3), (12, 16, 22), dtype=np.uint8)
 
+    ckey = (z, x, y, bool(show_labels))
+    with _TILE_RAM_LOCK:
+        cached = _TILE_RAM_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+
+    os.makedirs(TILE_CACHE_DIR, exist_ok=True)
     sat_path = os.path.join(TILE_CACHE_DIR, f"{z}_{y}_{x}.jpg")
     if os.path.exists(sat_path):
         sat = Image.open(sat_path).convert("RGBA")
     else:
         try:
-            r = session.get(EOX_TILE_URL.format(z=z, y=y, x=x), timeout=10)
+            r = session.get(EOX_TILE_URL.format(z=z, y=y, x=x), timeout=3.5)
             if r.status_code == 200:
                 img = Image.open(BytesIO(r.content)).convert("RGB")
                 img = ImageEnhance.Brightness(img).enhance(0.52)
@@ -1197,7 +1782,7 @@ def fetch_composite_tile(z, x, y, session, show_labels):
             lbl = Image.open(lbl_path).convert("RGBA")
         else:
             try:
-                r = session.get(LABEL_TILE_URL.format(z=z, y=y, x=x), timeout=10)
+                r = session.get(LABEL_TILE_URL.format(z=z, y=y, x=x), timeout=3.5)
                 if r.status_code == 200:
                     lbl = Image.open(BytesIO(r.content)).convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
                     lbl.save(lbl_path, "PNG")
@@ -1206,7 +1791,13 @@ def fetch_composite_tile(z, x, y, session, show_labels):
         if lbl is not None:
             sat = Image.alpha_composite(sat, lbl)
 
-    return sat.convert("RGB")
+    out_arr = np.asarray(sat.convert("RGB"), dtype=np.uint8).copy()
+    with _TILE_RAM_LOCK:
+        if len(_TILE_RAM_CACHE) >= _TILE_RAM_MAX:
+            for k_old in list(_TILE_RAM_CACHE.keys())[:_TILE_RAM_MAX // 4]:
+                _TILE_RAM_CACHE.pop(k_old, None)
+        _TILE_RAM_CACHE[ckey] = out_arr
+    return out_arr
 
 
 def render_map_bg(center_lat, center_lon, zoom_float, width, height, session, show_labels):
@@ -1222,14 +1813,113 @@ def render_map_bg(center_lat, center_lon, zoom_float, width, height, session, sh
     tx0, ty0 = int(math.floor(x0 / 256)), int(math.floor(y0 / 256))
     tx1, ty1 = int(math.floor(x1 / 256)), int(math.floor(y1 / 256))
 
-    canvas = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256), (12, 16, 22))
-    for tx in range(tx0, tx1 + 1):
-        for ty in range(ty0, ty1 + 1):
-            tile = fetch_composite_tile(z, tx, ty, session, show_labels)
-            canvas.paste(tile, ((tx - tx0) * 256, (ty - ty0) * 256))
+    ckey = (z, tx0, ty0, tx1, ty1, bool(show_labels))
+    if _CANVAS_CACHE["key"] == ckey and _CANVAS_CACHE["arr"] is not None:
+        canvas = _CANVAS_CACHE["arr"]
+    else:
+        n_tiles = 2 ** z
+        with _TILE_RAM_LOCK:
+            missing = [
+                (tx, ty)
+                for tx in range(tx0, tx1 + 1)
+                for ty in range(ty0, ty1 + 1)
+                if 0 <= ty < n_tiles and (z, tx % n_tiles, ty, bool(show_labels)) not in _TILE_RAM_CACHE
+            ]
+        if len(missing) > 1:
+            def _warm_tile(coords):
+                s_loc = requests.Session()
+                s_loc.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+                fetch_composite_tile(z, coords[0], coords[1], s_loc, show_labels)
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(_warm_tile, missing))
 
-    crop_box = (x0 - tx0 * 256, y0 - ty0 * 256, x1 - tx0 * 256, y1 - ty0 * 256)
-    return canvas.crop(crop_box).resize((width, height), Image.Resampling.BILINEAR)
+        ch = (ty1 - ty0 + 1) * 256
+        cw = (tx1 - tx0 + 1) * 256
+        canvas = np.full((ch, cw, 3), (12, 16, 22), dtype=np.uint8)
+        for tx in range(tx0, tx1 + 1):
+            for ty in range(ty0, ty1 + 1):
+                tile = fetch_composite_tile(z, tx, ty, session, show_labels)
+                ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
+                canvas[oy:oy + 256, ox:ox + 256] = tile
+        _CANVAS_CACHE["key"] = ckey
+        _CANVAS_CACHE["arr"] = canvas
+
+    rx0 = max(0, int(round(x0 - tx0 * 256)))
+    ry0 = max(0, int(round(y0 - ty0 * 256)))
+    rx1 = min(canvas.shape[1], max(rx0 + 2, int(round(x1 - tx0 * 256))))
+    ry1 = min(canvas.shape[0], max(ry0 + 2, int(round(y1 - ty0 * 256))))
+    crop = canvas[ry0:ry1, rx0:rx1]
+    return cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def alpha_blend_roi(dst_rgb, src_rgba, x, y):
+    """In-place fast C++/NumPy ROI alpha blend onto RGB uint8 framebuffer."""
+    H, W = dst_rgb.shape[:2]
+    sh, sw = src_rgba.shape[:2]
+    x0, y0 = int(round(x)), int(round(y))
+    x1, y1 = x0 + sw, y0 + sh
+    if x1 <= 0 or y1 <= 0 or x0 >= W or y0 >= H:
+        return
+    sx0 = max(0, -x0)
+    sy0 = max(0, -y0)
+    dx0 = max(0, x0)
+    dy0 = max(0, y0)
+    dx1 = min(W, x1)
+    dy1 = min(H, y1)
+    w_c = dx1 - dx0
+    h_c = dy1 - dy0
+    if w_c <= 0 or h_c <= 0:
+        return
+    src = src_rgba[sy0:sy0 + h_c, sx0:sx0 + w_c]
+    a = src[:, :, 3:4].astype(np.uint16)
+    roi = dst_rgb[dy0:dy1, dx0:dx1].astype(np.uint16)
+    dst_rgb[dy0:dy1, dx0:dx1] = ((roi * (255 - a) + src[:, :, :3].astype(np.uint16) * a + 127) // 255).astype(np.uint8)
+
+
+def render_text_sprite(text, font, fill=(255, 255, 255, 255), shadow_alpha=215, stroke=2, pad=12):
+    """Pre-render crisp text + OpenCV-blurred drop shadow into a tight RGBA NumPy array."""
+    if not text:
+        return None
+    dummy = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    bbox = ImageDraw.Draw(dummy).textbbox((0, 0), text, font=font)
+    tw = max(1, bbox[2] - bbox[0])
+    th = max(1, bbox[3] - bbox[1])
+    cw = tw + pad * 2 + stroke * 2
+    ch = th + pad * 2 + stroke * 2 + 4
+    ox = pad + stroke - bbox[0]
+    oy = pad + stroke - bbox[1]
+
+    shad = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(shad).text((ox, oy + 3), text, font=font, fill=shadow_alpha)
+    shad_arr = cv2.GaussianBlur(np.asarray(shad, dtype=np.uint8), (0, 0), 2.2)
+
+    fg_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(fg_img).text(
+        (ox, oy), text, font=font, fill=fill,
+        stroke_width=stroke, stroke_fill=(0, 0, 0, int(shadow_alpha * 0.65)),
+    )
+    fg_arr = np.asarray(fg_img, dtype=np.uint8)
+
+    # Composite black shadow beneath foreground text
+    out = np.zeros((ch, cw, 4), dtype=np.uint8)
+    sa = shad_arr.astype(np.uint16)
+    fa = fg_arr[:, :, 3].astype(np.uint16)
+    out_a = fa + (sa * (255 - fa) + 127) // 255
+    safe_a = np.maximum(out_a, 1)
+    for c in range(3):
+        out[:, :, c] = np.clip((fg_arr[:, :, c].astype(np.uint16) * fa) // safe_a, 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(out_a, 0, 255).astype(np.uint8)
+    return out
+
+
+def rotate_rgba_cv(rgba_arr, angle_deg):
+    """Fast OpenCV sprite rotation with expanded canvas so corners never clip."""
+    h, w = rgba_arr.shape[:2]
+    diag = int(math.ceil(math.hypot(w, h))) + 4
+    M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angle_deg, 1.0)
+    M[0, 2] += (diag - w) * 0.5
+    M[1, 2] += (diag - h) * 0.5
+    return cv2.warpAffine(rgba_arr, M, (diag, diag), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
 
 
 def make_vignette(width, height):
@@ -1260,17 +1950,29 @@ def load_font(size, bold=True):
 def draw_centered_shadow_text(base_img, y, text, font, fill=(255, 255, 255, 255), shadow_alpha=215, stroke=2):
     if not text:
         return base_img
-    tmp = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-    tdraw = ImageDraw.Draw(tmp)
-    bbox = tdraw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
+    dummy = ImageDraw.Draw(base_img)
+    bbox = dummy.textbbox((0, 0), text, font=font)
+    tw = max(1, bbox[2] - bbox[0])
+    th = max(1, bbox[3] - bbox[1])
+    pad = 16
+    crop_w = min(base_img.width, tw + pad * 2)
+    crop_h = th + pad * 2
     x = (base_img.width - tw) // 2
+    cx0 = max(0, x - pad)
+    cy0 = max(0, int(y) - pad)
 
-    tdraw.text((x, y + 3), text, font=font, fill=(0, 0, 0, shadow_alpha))
-    out = Image.alpha_composite(base_img, tmp.filter(ImageFilter.GaussianBlur(5)))
-    draw = ImageDraw.Draw(out)
-    draw.text((x, y), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0, int(shadow_alpha * 0.55)))
-    return out
+    # Render drop shadow only inside a tight strip instead of full 1080x1920 GaussianBlur
+    shad = Image.new("RGBA", (crop_w, crop_h), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shad)
+    rel_x = x - cx0
+    rel_y = int(y) - cy0
+    sdraw.text((rel_x, rel_y + 3), text, font=font, fill=(0, 0, 0, shadow_alpha))
+    shad = shad.filter(ImageFilter.GaussianBlur(4))
+    base_img.alpha_composite(shad, (cx0, cy0))
+
+    draw = ImageDraw.Draw(base_img)
+    draw.text((x, int(y)), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0, int(shadow_alpha * 0.55)))
+    return base_img
 
 
 def boxes_overlap(b1, b2, pad=8):
@@ -1393,18 +2095,17 @@ def find_ffmpeg():
     )
 
 
-def find_best_window(points, weights, cum_km, pins, full_main_frames, clip_frames, auto_flags=None):
+def find_best_window(hero_pts, weights, cum_km, pin_hit_w, full_main_frames, clip_frames, bg_loops=None):
     total_w = weights[-1]
     clip_w = total_w * min(1.0, clip_frames / max(full_main_frames, 1))
     if clip_w >= total_w * 0.98:
         return 0.0, 0
 
-    pin_indices = {info["hit_idx"] for info in pins.values()}
     best_score = -1.0
     best_start_w = 0.0
     best_start_idx = 0
 
-    steps = 60
+    steps = 64
     max_start_w = max(0.0, total_w - clip_w)
     for s in range(steps + 1):
         sw = (s / steps) * max_start_w
@@ -1412,20 +2113,19 @@ def find_best_window(points, weights, cum_km, pins, full_main_frames, clip_frame
 
         i0 = int(np.searchsorted(weights, sw, side="left"))
         i1 = int(np.searchsorted(weights, ew, side="right"))
-        i0 = min(i0, len(points) - 1)
-        i1 = min(max(i1, i0 + 1), len(points) - 1)
+        i0 = min(i0, len(hero_pts) - 1)
+        i1 = min(max(i1, i0 + 1), len(hero_pts) - 1)
 
         places = {
-            points[j]["place"] for j in range(i0, i1 + 1)
-            if points[j]["place"] and not any(rw in points[j]["place"].lower() for rw in ROAD_KEYWORDS)
+            hero_pts[j]["place"] for j in range(i0, i1 + 1)
+            if hero_pts[j].get("place") and not any(rw in hero_pts[j]["place"].lower() for rw in ROAD_KEYWORDS)
         }
-        pin_hits = sum(1 for j in range(i0, i1 + 1) if j in pin_indices)
+        pin_hits = sum(1 for pw in pin_hit_w.values() if sw <= pw <= ew)
         km_span = cum_km[i1] - cum_km[i0]
-        follow_frac = 1.0
-        if auto_flags is not None and i1 > i0:
-            follow_frac = sum(1 for j in range(i0, i1 + 1) if not auto_flags[j]) / (i1 - i0 + 1)
-
-        score = (len(places) * 18.0 + pin_hits * 28.0 + min(km_span, 350.0) * 0.25) * (0.45 + 0.55 * follow_frac)
+        bg_hits = sum(1 for lp in (bg_loops or []) if sw <= lp["reveal_w"] <= ew)
+        # Prefer rich scenic journeys (90..450 km) with pins, distinct cities, and live background blooms
+        km_score = min(km_span, 420.0) * 0.25 if km_span >= 40.0 else km_span * 0.05
+        score = len(places) * 18.0 + pin_hits * 28.0 + km_score + min(bg_hits, 8) * 10.0
         if score > best_score:
             best_score = score
             best_start_w = sw
@@ -1434,25 +2134,19 @@ def find_best_window(points, weights, cum_km, pins, full_main_frames, clip_frame
     return best_start_w, best_start_idx
 
 
-def precompute_exact_pin_arrival_times(points, weights, pins, start_w, start_idx, intro_frames, main_frames, full_main_frames, fps):
-    """Simulate the exact frame loop to get frame-accurate arrival timestamps for SFX sync."""
-    total_w = max(weights[-1], 1e-6)
-    idx = start_idx
-    arrived = {}
-    for f in range(main_frames):
-        target_w = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
-        while idx < len(points) - 2 and weights[idx + 1] < target_w:
-            idx += 1
-        for pl_key, info in pins.items():
-            if pl_key not in arrived and idx >= info["hit_idx"]:
-                # Only trigger chime if this pin is genuinely arrived at during the clip (not already passed at frame 0)
-                if f > 2:
-                    arrived[pl_key] = (intro_frames + f) / fps
-                else:
-                    arrived[pl_key] = None
+def precompute_exact_pin_arrival_times(pin_hit_w, total_w, start_w, intro_frames, main_frames, full_main_frames, fps):
+    """Exact arrival SFX timestamps across Hero + AUTO-PLOT pin hits."""
+    arrived = []
+    span_w = (main_frames / max(full_main_frames - 1, 1)) * total_w
+    end_w = min(total_w, start_w + span_w)
+    for pw in pin_hit_w.values():
+        if start_w < pw <= end_w:
+            frac = (pw - start_w) / max(span_w, 1e-6)
+            f = frac * main_frames
+            if f > 2.0:
+                arrived.append((intro_frames + f) / fps)
 
-    # Space chimes by at least 1.8s so back-to-back pins never sound cluttered
-    times = sorted(t for t in arrived.values() if t is not None)
+    times = sorted(arrived)
     spaced = []
     for t in times:
         if not spaced or (t - spaced[-1]) >= 1.8:
@@ -1568,81 +2262,227 @@ def render_intro_frame(f, intro_frames, W, H, S, year, tagline, first_map_rgb, f
     return bg.convert("RGB")
 
 
+def probe_h264_encoder(ffmpeg_exe, quick_draft=False):
+    """Detect fastest working H.264 encoder (Intel QSV / NVIDIA NVENC / AMD AMF -> libx264 fallback)."""
+    for enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+        try:
+            r = subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-c:v", enc, "-f", "null", "-"],
+                capture_output=True, text=True, timeout=6,
+            )
+            if r.returncode == 0:
+                if enc == "h264_nvenc":
+                    cq = "27" if quick_draft else "23"
+                    return enc, ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p4", "-cq", cq]
+                if enc == "h264_qsv":
+                    q = "29" if quick_draft else "26"
+                    return enc, ["-c:v", "h264_qsv", "-pix_fmt", "nv12", "-preset", "faster", "-global_quality", q]
+                if enc == "h264_amf":
+                    return enc, ["-c:v", "h264_amf", "-pix_fmt", "yuv420p", "-quality", "speed"]
+        except Exception:
+            pass
+    crf = "25" if quick_draft else "21"
+    preset = "ultrafast" if quick_draft else "faster"
+    return "libx264", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", crf, "-preset", preset]
+
+
 def prepare_timeline_render_data(points):
     session = requests.Session()
     session.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
     osm_landmarks = fetch_osm_map_landmarks(points, session)
+    points = verify_and_curve_flights(points, osm_landmarks)
+    points = subdivide_long_ground_segments(points, max_step_km=4.0)
     points = enrich_places_if_missing(points, osm_landmarks, session)
     pins = auto_detect_pins(points, max_pins=30)
     pin_hit_indices = {info["hit_idx"] for info in pins.values()}
-    seg_dists, cum_km, weights_reel, auto_reel = compute_adaptive_weights(points, pin_hit_indices, montage_strength=1.0)
-    _, _, weights_balanced, auto_bal = compute_adaptive_weights(points, pin_hit_indices, montage_strength=0.55)
-    _, _, weights_scenic, auto_scenic = compute_adaptive_weights(points, pin_hit_indices, montage_strength=0.0)
+    hubs, hub_ids, hub_dists = detect_hubs(points, radius_km=9.0)
+
+    seg_dists = [0.0] * len(points)
+    cum_km = [0.0] * len(points)
+    for i in range(1, len(points)):
+        seg_dists[i] = haversine_km(points[i - 1]["lat"], points[i - 1]["lon"], points[i]["lat"], points[i]["lon"])
+        cum_km[i] = cum_km[i - 1] + seg_dists[i]
+
+    auto_reel, _ = _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=1.0)
+    auto_bal, _ = _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=0.55)
+    auto_scenic, _ = _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hub_ids, hub_dists, montage_strength=0.0)
+
+    track_reel = build_dual_track(points, seg_dists, cum_km, auto_reel, pins, hubs, target_hero_s=48.0)
+    track_bal = build_dual_track(points, seg_dists, cum_km, auto_bal, pins, hubs, target_hero_s=78.0)
+    track_scenic = build_dual_track(points, seg_dists, cum_km, auto_scenic, pins, hubs, target_hero_s=None)
+
     return {
         "points": points,
         "osm_landmarks": osm_landmarks,
         "pins": pins,
+        "hubs": hubs,
+        "hub_ids": hub_ids,
+        "hub_dists": hub_dists,
         "seg_dists": seg_dists,
         "cum_km": cum_km,
-        "weights_reel": weights_reel,
-        "weights_balanced": weights_balanced,
-        "weights_scenic": weights_scenic,
+        "weights_reel": track_reel["hero_weights"],
+        "weights_balanced": track_bal["hero_weights"],
+        "weights_scenic": track_scenic["hero_weights"],
         "auto_reel": auto_reel,
         "auto_balanced": auto_bal,
         "auto_scenic": auto_scenic,
+        "track_reel": track_reel,
+        "track_balanced": track_bal,
+        "track_scenic": track_scenic,
     }
 
 
-def _build_trip_blocks(points, seg_dists, auto_flags):
-    """Group thousands of raw GPS points into ~10-35 high-level trips/city blocks for clean review."""
+def _build_trip_blocks(points, seg_dists, auto_flags, hub_ids=None, hubs=None):
+    """Group thousands of GPS points into ~12-35 important Cities / Hubs & Inter-City Trips (hiding tiny local hops)."""
     blocks = []
     if not points:
         return blocks
-    cur_start = 0
-    cur_label = simplify_place_for_ticker(points[0].get("place", "")) or "<MISSING>"
-    cur_mode = "FLIGHT" if points[0].get("mode") == "flight" else ("AUTO-PLOT" if auto_flags[0] else "FOLLOW")
-    cur_km = 0.0
 
+    hubs = hubs or []
+
+    def _anchor_key(idx):
+        if points[idx].get("mode") == "flight":
+            return ("FLIGHT", -1)
+        if hubs:
+            best_d = 999.0
+            best_h = -1
+            for h in hubs:
+                d = haversine_km(points[idx]["lat"], points[idx]["lon"], h["lat"], h["lon"])
+                if d < best_d:
+                    best_d = d
+                    best_h = h["id"]
+            # Group metro vicinity (<= 18 km around a Hub) as one city anchor
+            if best_d <= 18.0:
+                return ("HUB", best_h)
+        if points[idx].get("is_visit") or points[idx].get("dwell_min", 0.0) >= 60.0:
+            lbl = simplify_place_for_ticker(points[idx].get("place", ""))
+            city = lbl.split(",")[-1].strip().lower() if lbl else ""
+            if city:
+                return ("STOP", city)
+        return ("TRAVEL", "corridor")
+
+    def _best_block_label(i0, i1, anc):
+        if anc[0] == "FLIGHT":
+            p0 = simplify_place_for_ticker(points[i0].get("place", "")).split(",")[-1].strip()
+            p1 = simplify_place_for_ticker(points[i1].get("place", "")).split(",")[-1].strip()
+            if p0 and p1 and p0.lower() != p1.lower():
+                return f"Flight: {p0} -> {p1}"
+            return "Flight"
+        counts = defaultdict(int)
+        for k in range(i0, i1 + 1):
+            lbl = simplify_place_for_ticker(points[k].get("place", ""))
+            if lbl:
+                part = lbl.split(",")[-1].strip() if "," in lbl else lbl
+                counts[part] += 1
+        top_name = max(counts.items(), key=lambda kv: kv[1])[0] if counts else "<MISSING>"
+        if anc[0] == "TRAVEL":
+            p0 = simplify_place_for_ticker(points[max(0, i0 - 1)].get("place", "")).split(",")[-1].strip()
+            p1 = simplify_place_for_ticker(points[min(len(points) - 1, i1 + 1)].get("place", "")).split(",")[-1].strip()
+            if p0 and p1 and p0.lower() != p1.lower():
+                return f"Trip: {p0} -> {p1}"
+            return f"Travel ({top_name})"
+        return top_name
+
+    # Smooth out tiny < 6 pt anchor glitches so transit corridors don't fragment
+    anchors = [_anchor_key(i) for i in range(len(points))]
+    for i in range(1, len(anchors) - 1):
+        if anchors[i][0] == "TRAVEL" and anchors[i - 1][0] == "HUB" and anchors[i - 1] == anchors[i + 1]:
+            anchors[i] = anchors[i - 1]
+
+    raw_runs = []
+    cur_start = 0
+    cur_anc = anchors[0]
+    cur_km = 0.0
     for i in range(1, len(points)):
-        lbl = simplify_place_for_ticker(points[i].get("place", "")) or "<MISSING>"
-        mode = "FLIGHT" if points[i].get("mode") == "flight" else ("AUTO-PLOT" if auto_flags[i] else "FOLLOW")
+        anc = anchors[i]
         d = seg_dists[i]
-        same_city = (
-            lbl == cur_label
-            or lbl == "<MISSING>"
-            or cur_label == "<MISSING>"
-            or lbl.split(",")[-1].strip() == cur_label.split(",")[-1].strip()
-        )
-        # Only split on FLIGHT transitions, or on a real city/place change after >= 5 km
-        flight_change = (mode == "FLIGHT") != (cur_mode == "FLIGHT")
-        if flight_change or (not same_city and cur_km >= 5.0):
-            blocks.append({
-                "i0": cur_start,
-                "i1": i - 1,
-                "label": cur_label,
-                "mode": cur_mode,
-                "km": cur_km,
-                "auto_pts": sum(1 for k in range(cur_start, i) if auto_flags[k]),
-            })
+        split_needed = (anc != cur_anc)
+        # Never split a HUB just by distance; only split long distant TRAVEL if moving to a genuinely far non-hub area
+        if not split_needed and anc[0] == "STOP" and haversine_km(points[cur_start]["lat"], points[cur_start]["lon"], points[i]["lat"], points[i]["lon"]) >= 50.0:
+            split_needed = True
+        if split_needed:
+            raw_runs.append((cur_start, i - 1, cur_anc, cur_km))
             cur_start = i
-            cur_label = lbl
-            cur_mode = mode
+            cur_anc = anc
             cur_km = d
         else:
             cur_km += d
-            if cur_label == "<MISSING>" and lbl != "<MISSING>":
-                cur_label = lbl
-    blocks.append({
-        "i0": cur_start,
-        "i1": len(points) - 1,
-        "label": cur_label,
-        "mode": cur_mode,
-        "km": cur_km,
-        "auto_pts": sum(1 for k in range(cur_start, len(points)) if auto_flags[k]),
-    })
-    for b in blocks:
-        if b["mode"] != "FLIGHT":
-            b["mode"] = "AUTO-PLOT" if b["auto_pts"] > (b["i1"] - b["i0"] + 1) * 0.4 else "FOLLOW"
+    raw_runs.append((cur_start, len(points) - 1, cur_anc, cur_km))
+
+    # Merge short non-flight hops/corridors (< 35 km) and fold consecutive identical Hubs together
+    coalesced = []
+    for i0, i1, anc, km in raw_runs:
+        if coalesced and anc[0] != "FLIGHT" and coalesced[-1][2][0] != "FLIGHT":
+            prev_0, prev_1, prev_anc, prev_km = coalesced[-1]
+            # Merge short pass-through corridor into the preceding or following Hub
+            if anc[0] == "TRAVEL" and km < 35.0:
+                coalesced[-1] = (prev_0, i1, prev_anc, prev_km + km)
+                continue
+            if anc == prev_anc:
+                coalesced[-1] = (prev_0, i1, prev_anc, prev_km + km)
+                continue
+        coalesced.append((i0, i1, anc, km))
+
+    # Second pass: absorb transit TRAVEL corridors < 130 km & fold adjacent fragments
+    final_runs = []
+    for i0, i1, anc, km in coalesced:
+        if final_runs and anc[0] != "FLIGHT" and final_runs[-1][2][0] != "FLIGHT":
+            prev_0, prev_1, prev_anc, prev_km = final_runs[-1]
+            if (anc[0] == "TRAVEL" and km < 130.0) or km < 35.0 or anc == prev_anc:
+                keep_anc = prev_anc if prev_anc[0] == "HUB" or anc[0] == "TRAVEL" else anc
+                final_runs[-1] = (prev_0, i1, keep_anc, prev_km + km)
+                continue
+        final_runs.append((i0, i1, anc, km))
+
+    # Merge consecutive blocks resolving to the same city label (e.g. Doha / Islamabad across sub-hubs)
+    dedup_runs = []
+    for i0, i1, anc, km in final_runs:
+        lbl = _best_block_label(i0, i1, anc).lower()
+        if dedup_runs and anc[0] != "FLIGHT" and dedup_runs[-1][2][0] != "FLIGHT":
+            p0, p1, panc, pkm, plbl = dedup_runs[-1]
+            if lbl == plbl and anc[0] != "TRAVEL" and panc[0] != "TRAVEL":
+                dedup_runs[-1] = (p0, i1, panc if pkm >= km else anc, pkm + km, plbl)
+                continue
+        dedup_runs.append((i0, i1, anc, km, lbl))
+    final_runs = [(a, b, c, d) for a, b, c, d, _ in dedup_runs]
+
+    # Third pass: compact repeating/small non-flight chapters until <= 20 important blocks fit cleanly on screen
+    while len(final_runs) > 20:
+        best_idx = -1
+        best_km = 1e18
+        for idx_r in range(len(final_runs) - 1):
+            a_anc = final_runs[idx_r][2]
+            b_anc = final_runs[idx_r + 1][2]
+            if a_anc[0] == "FLIGHT" or b_anc[0] == "FLIGHT":
+                continue
+            pair_km = min(final_runs[idx_r][3], final_runs[idx_r + 1][3])
+            if pair_km < best_km:
+                best_km = pair_km
+                best_idx = idx_r
+        if best_idx < 0:
+            break
+        a0, a1, a_anc, a_km = final_runs[best_idx]
+        b0, b1, b_anc, b_km = final_runs[best_idx + 1]
+        keep_anc = a_anc if a_km >= b_km else b_anc
+        final_runs[best_idx:best_idx + 2] = [(a0, b1, keep_anc, a_km + b_km)]
+
+    for i0, i1, anc, km in final_runs:
+        auto_km = sum(seg_dists[k] for k in range(max(1, i0), i1 + 1) if auto_flags[k])
+        if anc[0] == "FLIGHT":
+            mode = "FLIGHT"
+        elif auto_km > km * 0.70:
+            mode = "AUTO-PLOT"
+        elif auto_km > km * 0.25:
+            mode = "MIXED"
+        else:
+            mode = "FOLLOW"
+        blocks.append({
+            "i0": i0,
+            "i1": i1,
+            "label": _best_block_label(i0, i1, anc),
+            "mode": mode,
+            "km": km,
+        })
     return blocks
 
 
@@ -1653,7 +2493,7 @@ def maybe_review_and_edit_trips(prep, year):
 
     points = prep["points"]
     while True:
-        blocks = _build_trip_blocks(points, prep["seg_dists"], prep["auto_reel"])
+        blocks = _build_trip_blocks(points, prep["seg_dists"], prep["auto_reel"], prep.get("hub_ids"), prep.get("hubs"))
         print("\n" + "-" * 72)
         print(f"  TRIP SUMMARY ({len(blocks)} blocks from {len(points):,} GPS points)")
         print("-" * 72)
@@ -1717,6 +2557,179 @@ def maybe_review_and_edit_trips(prep, year):
     return prep
 
 
+def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames, full_main_frames, outro_frames, all_clat, all_clon, outro_zoom, fps, width, height):
+    """
+    Precompute a zero-phase Gaussian-smoothed drone camera trajectory + screen-safe framing check
+    for ALL main and outro frames BEFORE rendering Frame 0 (zero lag, zero shakiness, zero offscreen drops!).
+    """
+    nh = len(hero_pts)
+    total_w = max(weights[-1], 1e-6)
+    h_lats = np.zeros(main_frames, dtype=np.float64)
+    h_lons = np.zeros(main_frames, dtype=np.float64)
+    h_fly = np.zeros(main_frames, dtype=bool)
+    h_hid = np.full(main_frames, -1, dtype=np.int32)
+    h_idx = np.zeros(main_frames, dtype=np.int32)
+    h_t = np.zeros(main_frames, dtype=np.float64)
+    h_w = np.zeros(main_frames, dtype=np.float64)
+
+    idx = 0
+    for f in range(main_frames):
+        tw = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
+        while idx < nh - 2 and weights[idx + 1] < tw:
+            idx += 1
+        sw = max(weights[idx + 1] - weights[idx], 1e-6)
+        t = max(0.0, min(1.0, (tw - weights[idx]) / sw))
+        dlat = hero_pts[idx]["lat"] + t * (hero_pts[idx + 1]["lat"] - hero_pts[idx]["lat"])
+        dlon = hero_pts[idx]["lon"] + t * (hero_pts[idx + 1]["lon"] - hero_pts[idx]["lon"])
+        fly = (hero_pts[idx].get("mode") == "flight") or (hero_pts[min(idx + 1, nh - 1)].get("mode") == "flight")
+        h_lats[f] = dlat
+        h_lons[f] = dlon
+        h_fly[f] = fly
+        h_idx[f] = idx
+        h_t[f] = t
+        h_w[f] = tw
+        if not fly and hubs:
+            bd, bh = 999.0, -1
+            for h in hubs:
+                dh = haversine_km(dlat, dlon, h["lat"], h["lon"])
+                if dh < bd:
+                    bd, bh = dh, h["id"]
+            if bd <= 10.5:
+                h_hid[f] = bh
+
+    # Fill tiny < 10-frame edge blips out of a Hub lock so zoom/pan never stutters at borders
+    f = 0
+    while f < main_frames:
+        j = f
+        while j < main_frames and h_hid[j] == h_hid[f]:
+            j += 1
+        if h_hid[f] == -1 and f > 0 and j < main_frames and h_hid[f - 1] >= 0 and h_hid[f - 1] == h_hid[j] and (j - f) < 10:
+            h_hid[f:j] = h_hid[f - 1]
+        elif h_hid[f] >= 0 and (j - f) < max(12, int(0.45 * fps)):
+            # Brief drive-through across a Hub (<0.45s): stay in road camera mode smoothly
+            h_hid[f:j] = -1
+        f = j
+
+    tgt_lat = h_lats.copy()
+    tgt_lon = h_lons.copy()
+    tgt_zoom = np.full(main_frames, 9.2, dtype=np.float64)
+
+    win_half = max(15, int(1.6 * fps))
+    f = 0
+    while f < main_frames:
+        j = f
+        hid = int(h_hid[f])
+        fly = bool(h_fly[f])
+        while j < main_frames and int(h_hid[j]) == hid and bool(h_fly[j]) == fly:
+            j += 1
+        if fly:
+            sp_lat = max(float(h_lats[f:j].max() - h_lats[f:j].min()), 0.8)
+            sp_lon = max(float(h_lons[f:j].max() - h_lons[f:j].min()), 0.8)
+            fz = min(7.8, max(5.6, math.log2((1080.0 / 256.0) * 360.0 / (sp_lon * 2.2)), math.log2((1920.0 / 256.0) * 180.0 / (sp_lat * 2.4))))
+            tgt_zoom[f:j] = min(8.2, fz + min(0.25, z_off * 0.20))
+        elif hid >= 0 and hid < len(hubs):
+            h = hubs[hid]
+            tgt_lat[f:j] = h["lat"]
+            tgt_lon[f:j] = h["lon"]
+            tgt_zoom[f:j] = min(12.2, h["zoom"] + z_off * 0.40)
+        else:
+            for m in range(f, j):
+                m0 = max(f, m - win_half)
+                m1 = min(j, m + win_half + 1)
+                sp_lat = max(float(h_lats[m0:m1].max() - h_lats[m0:m1].min()), 0.22)
+                sp_lon = max(float(h_lons[m0:m1].max() - h_lons[m0:m1].min()), 0.22)
+                fit_z = min(
+                    10.1,
+                    max(
+                        8.3,
+                        math.log2((1080.0 / 256.0) * 360.0 / (sp_lon * 2.35)),
+                        math.log2((1920.0 / 256.0) * 180.0 / (sp_lat * 2.55)),
+                    ),
+                )
+                tgt_zoom[m] = fit_z + z_off * 0.28
+        f = j
+
+    # Zero-phase Gaussian drone camera smoothing
+    cam_zoom = _gaussian_smooth_1d(tgt_zoom, 1.40 * fps)
+    cam_lat = _gaussian_smooth_1d(tgt_lat, 1.15 * fps)
+    cam_lon = _gaussian_smooth_1d(tgt_lon, 1.15 * fps)
+
+    # Guarantee 0 offscreen frames: gently pull camera if hero drifts near safe HUD margin, then polish
+    nudged = False
+    for m in range(main_frames):
+        z = cam_zoom[m]
+        cx, cy = latlon_to_world(cam_lat[m], cam_lon[m], z)
+        dx, dy = latlon_to_world(h_lats[m], h_lons[m], z)
+        ox = dx - cx + width * 0.5
+        oy = dy - cy + height * 0.5
+        x_lim = width * 0.34
+        y_top, y_bot = height * 0.27, height * 0.76
+        err_x = 0.0
+        err_y = 0.0
+        if ox < width * 0.5 - x_lim:
+            err_x = ox - (width * 0.5 - x_lim)
+        elif ox > width * 0.5 + x_lim:
+            err_x = ox - (width * 0.5 + x_lim)
+        if oy < y_top:
+            err_y = oy - y_top
+        elif oy > y_bot:
+            err_y = oy - y_bot
+        if err_x != 0.0 or err_y != 0.0:
+            nudged = True
+            # Convert world pixel error back into deg pull cleanly
+            n_w = 256.0 * (2.0 ** z)
+            cam_lon[m] += (err_x / n_w) * 360.0
+            lat_rad = math.radians(max(-85.0, min(85.0, cam_lat[m])))
+            deg_per_px_lat = (360.0 / n_w) * math.cos(lat_rad)
+            cam_lat[m] -= err_y * deg_per_px_lat
+    if nudged:
+        cam_lat = _gaussian_smooth_1d(cam_lat, 0.35 * fps)
+        cam_lon = _gaussian_smooth_1d(cam_lon, 0.35 * fps)
+
+    # Smooth smoothed heading from symmetric multi-frame tangent (eliminates jittery car wobble!)
+    s_lat = _gaussian_smooth_1d(h_lats, 0.22 * fps)
+    s_lon = _gaussian_smooth_1d(h_lons, 0.22 * fps)
+    headings = np.zeros(main_frames, dtype=np.float64)
+    last_h = 0.0
+    if nh > 1:
+        last_h = bearing_deg(hero_pts[0]["lat"], hero_pts[0]["lon"], hero_pts[1]["lat"], hero_pts[1]["lon"])
+    for m in range(main_frames):
+        m0 = max(0, m - 2)
+        m1 = min(main_frames - 1, m + 2)
+        if haversine_km(s_lat[m0], s_lon[m0], s_lat[m1], s_lon[m1]) > 0.004:
+            last_h = bearing_deg(s_lat[m0], s_lon[m0], s_lat[m1], s_lon[m1])
+        headings[m] = last_h
+
+    # Append smooth Outro camera sequence seamlessly from main_frames[-1]
+    out_lats = np.zeros(outro_frames, dtype=np.float64)
+    out_lons = np.zeros(outro_frames, dtype=np.float64)
+    out_zoom = np.zeros(outro_frames, dtype=np.float64)
+    c0_lat, c0_lon, c0_z = cam_lat[-1], cam_lon[-1], cam_zoom[-1]
+    for k in range(outro_frames):
+        ot = k / max(outro_frames - 1, 1)
+        ease_z = 1.0 - (1.0 - ot) ** 3
+        ease_p = ot * ot * (3.0 - 2.0 * ot)
+        out_zoom[k] = c0_z + (outro_zoom - c0_z) * ease_z
+        out_lats[k] = c0_lat + (all_clat - c0_lat) * ease_p
+        out_lons[k] = c0_lon + (all_clon - c0_lon) * ease_p
+
+    return {
+        "cam_lat": cam_lat,
+        "cam_lon": cam_lon,
+        "cam_zoom": cam_zoom,
+        "out_lat": out_lats,
+        "out_lon": out_lons,
+        "out_zoom": out_zoom,
+        "dot_lat": h_lats,
+        "dot_lon": h_lons,
+        "is_fly": h_fly,
+        "h_idx": h_idx,
+        "h_t": h_t,
+        "h_w": h_w,
+        "headings": headings,
+    }
+
+
 def render_video(points, year, cfg, prep=None):
     W, H, FPS = cfg["width"], cfg["height"], cfg["fps"]
     S = W / 1080.0
@@ -1731,60 +2744,59 @@ def render_video(points, year, cfg, prep=None):
 
     if prep is None:
         prep = prepare_timeline_render_data(points)
-    points = prep["points"]
+    all_points = prep["points"]
     pins = prep["pins"]
     osm_landmarks = prep["osm_landmarks"] if cfg["show_labels"] else []
-    seg_dists = prep["seg_dists"]
-    cum_km = prep["cum_km"]
+    hubs = prep.get("hubs", [])
     wm = cfg.get("weight_mode", "reel")
-    weights = prep["weights_scenic"] if wm == "scenic" else (prep["weights_balanced"] if wm == "balanced" else prep["weights_reel"])
-    auto_flags = prep["auto_scenic"] if wm == "scenic" else (prep["auto_balanced"] if wm == "balanced" else prep["auto_reel"])
+    track = prep.get("track_scenic") if wm == "scenic" else (prep.get("track_balanced") if wm == "balanced" else prep.get("track_reel"))
+    if track is None:
+        prep = prepare_timeline_render_data(all_points)
+        all_points = prep["points"]
+        track = prep.get("track_scenic") if wm == "scenic" else (prep.get("track_balanced") if wm == "balanced" else prep.get("track_reel"))
 
+    hero_pts = track["hero_pts"]
+    h_cum_km = track["hero_cum_km"]
+    weights = track["hero_weights"]
+    bg_loops = track["bg_loops"]
+    pin_hit_w = track["pin_hit_w"]
+    total_km = track["total_km"]
+    total_w = max(weights[-1], 1e-6)
     z_off = cfg.get("zoom_offset", 1.15)
-    raw_zooms = []
-    n_pts = len(points)
-    for i in range(n_pts):
-        lo_w = max(0, i - 12)
-        hi_w = min(n_pts, i + 48)
-        has_flight = any(points[j].get("mode") == "flight" for j in range(lo_w, hi_w))
-        if has_flight:
-            z = 6.7 + min(0.3, z_off * 0.25)
-        else:
-            win_lats = [points[j]["lat"] for j in range(lo_w, hi_w)]
-            win_lons = [points[j]["lon"] for j in range(lo_w, hi_w)]
-            span_deg = max(max(win_lats) - min(win_lats), max(win_lons) - min(win_lons))
-            local_km = sum(seg_dists[lo_w:hi_w])
-            if span_deg > 1.8 or local_km > 180:
-                z = 7.4 + min(0.4, z_off * 0.3)
-            elif span_deg > 0.65 or local_km > 65:
-                z = 8.9 + z_off * 0.6
-            elif local_km > 24:
-                z = 10.5 + z_off * 0.8
-            elif local_km > 8:
-                z = 11.7 + z_off
-            else:
-                z = 12.8 + z_off
-        raw_zooms.append(max(5.5, min(14.3, z)))
-    k = 48
-    pad = [raw_zooms[0]] * k + raw_zooms + [raw_zooms[-1]] * k
-    smooth_zooms = [sum(pad[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(len(raw_zooms))]
 
-    active_months = sorted({p["dt"].month for p in points})
+    # Precompute Web Mercator world coords at zoom 0 for Hero points
+    lats_arr = np.clip(np.array([p["lat"] for p in hero_pts], dtype=np.float64), -85.0511, 85.0511)
+    lons_arr = np.array([p["lon"] for p in hero_pts], dtype=np.float64)
+    wx0_arr = (lons_arr + 180.0) / 360.0 * 256.0
+    lat_r = np.radians(lats_arr)
+    wy0_arr = (1.0 - np.log(np.tan(lat_r) + 1.0 / np.cos(lat_r)) / math.pi) / 2.0 * 256.0
+    months_arr = np.array([p["dt"].month - 1 for p in hero_pts], dtype=np.int32)
+    is_flight_arr = np.array([p.get("mode") == "flight" for p in hero_pts], dtype=bool)
+
+    active_months = sorted({p["dt"].month for p in all_points})
     unique_places = sorted({
-        p["place"] for p in points
-        if p["place"] and not any(rw in p["place"].lower() for rw in ROAD_KEYWORDS)
+        p["place"] for p in all_points
+        if p.get("place") and not any(rw in p["place"].lower() for rw in ROAD_KEYWORDS)
     })
 
-    start_p = points[0]
-    farthest_p = max(points, key=lambda p: haversine_km(start_p["lat"], start_p["lon"], p["lat"], p["lon"]))
+    start_p = all_points[0]
+    farthest_p = max(all_points, key=lambda p: haversine_km(start_p["lat"], start_p["lon"], p["lat"], p["lon"]))
     max_reach_km = haversine_km(start_p["lat"], start_p["lon"], farthest_p["lat"], farthest_p["lon"])
-    farthest_label = simplify_place_for_ticker(farthest_p["place"]) or f"{int(round(max_reach_km)):,} KM AWAY"
+    farthest_raw_name = simplify_place_for_ticker(farthest_p.get("place", ""))
+    if not farthest_raw_name:
+        near_named = [p for p in all_points if p.get("place") and not any(rw in p["place"].lower() for rw in ROAD_KEYWORDS)]
+        if near_named:
+            best_np = min(near_named, key=lambda p: haversine_km(farthest_p["lat"], farthest_p["lon"], p["lat"], p["lon"]))
+            if haversine_km(farthest_p["lat"], farthest_p["lon"], best_np["lat"], best_np["lon"]) <= 35.0:
+                farthest_raw_name = simplify_place_for_ticker(best_np["place"])
+        if not farthest_raw_name and osm_landmarks:
+            best_lm = min(osm_landmarks, key=lambda lm: haversine_km(farthest_p["lat"], farthest_p["lon"], lm["lat"], lm["lon"]))
+            if haversine_km(farthest_p["lat"], farthest_p["lon"], best_lm["lat"], best_lm["lon"]) <= 50.0:
+                farthest_raw_name = best_lm["name"]
+    farthest_label = farthest_raw_name or f"{int(round(max_reach_km)):,} KM AWAY"
 
-    total_w = max(weights[-1], 1e-6)
-    total_km = cum_km[-1]
-
-    lats = [p["lat"] for p in points]
-    lons = [p["lon"] for p in points]
+    lats = [p["lat"] for p in all_points]
+    lons = [p["lon"] for p in all_points]
     all_clat = (min(lats) + max(lats)) / 2.0
     all_clon = (min(lons) + max(lons)) / 2.0
     outro_zoom = min(
@@ -1796,48 +2808,27 @@ def render_video(points, year, cfg, prep=None):
         ),
     )
 
-    # Precompute steady city framing (centroid & zoom) for each AUTO-PLOT batch
-    auto_batch_cam = {}
-    bi = 0
-    while bi < len(points):
-        if auto_flags[bi]:
-            bj = bi
-            while bj < len(points) and auto_flags[bj]:
-                bj += 1
-            b_lats = [points[k]["lat"] for k in range(bi, bj)]
-            b_lons = [points[k]["lon"] for k in range(bi, bj)]
-            b_clat = (min(b_lats) + max(b_lats)) / 2.0
-            b_clon = (min(b_lons) + max(b_lons)) / 2.0
-            lat_sp = max(max(b_lats) - min(b_lats), 0.04)
-            lon_sp = max(max(b_lons) - min(b_lons), 0.04)
-            fit_z = min(
-                12.1 + 0.3 * z_off,
-                max(8.5, math.log2(360.0 / (lon_sp * 2.2)), math.log2(180.0 / (lat_sp * 2.2)) - 0.2),
-            )
-            cam_info = (b_clat, b_clon, fit_z)
-            for k_idx in range(bi, bj):
-                auto_batch_cam[k_idx] = cam_info
-            bi = bj
-        else:
-            bi += 1
-
     start_w = 0.0
     start_idx = 0
     if cfg.get("test_mode"):
-        start_w, start_idx = find_best_window(points, weights, cum_km, pins, full_main_frames, main_frames, auto_flags=auto_flags)
+        start_w, start_idx = find_best_window(hero_pts, weights, h_cum_km, pin_hit_w, full_main_frames, main_frames, bg_loops=bg_loops)
         end_w = min(total_w, start_w + (main_frames / max(full_main_frames, 1)) * total_w)
-        end_idx = min(int(np.searchsorted(weights, end_w, side="right")), len(points) - 1)
+        end_idx = min(int(np.searchsorted(weights, end_w, side="right")), len(hero_pts) - 1)
+        bg_in_win_km = sum(lp["km"] for lp in bg_loops if start_w <= lp["reveal_w"] <= end_w)
+        span_km = (h_cum_km[end_idx] - h_cum_km[start_idx]) + bg_in_win_km
         print(
             f"\n  Selected best 20s highlight: "
-            f"{points[start_idx]['dt'].strftime('%b %d')} - {points[end_idx]['dt'].strftime('%b %d')} "
-            f"({int(round(cum_km[end_idx] - cum_km[start_idx])):,} km at exact full-video speed)"
+            f"{hero_pts[start_idx]['dt'].strftime('%b %d')} - {hero_pts[end_idx]['dt'].strftime('%b %d')} "
+            f"({int(round(span_km)):,} km at exact full-video speed)"
         )
+
+    cam_track = precompute_drone_camera(
+        hero_pts, weights, hubs, z_off, start_w, main_frames, full_main_frames, outro_frames,
+        all_clat, all_clon, outro_zoom, FPS, W, H
+    )
 
     total_sec = total_frames / FPS
     print(f"\n[Step 3/4] Rendering {total_frames:,} frames ({total_sec:.1f}s @ {W}x{H})...")
-
-    vignette = make_vignette(W, H)
-    black_img = Image.new("RGB", (W, H), (0, 0, 0))
 
     font_km = load_font(86 * S, bold=True)
     font_date = load_font(33 * S, bold=True)
@@ -1854,11 +2845,10 @@ def render_video(points, year, cfg, prep=None):
     font_stat_val = load_font(42 * S, bold=True)
     font_credit = load_font(17 * S, bold=False)
 
-    # Frame-exact SFX synthesis
     sfx_wav_path = None
     if cfg.get("use_sfx"):
         ping_times = precompute_exact_pin_arrival_times(
-            points, weights, pins, start_w, start_idx, intro_frames, main_frames, full_main_frames, FPS
+            pin_hit_w, total_w, start_w, intro_frames, main_frames, full_main_frames, FPS
         )
         sfx_wav_path = os.path.join(BASE_DIR, "_temp_sfx.wav")
         synthesize_sfx_wav(
@@ -1870,6 +2860,8 @@ def render_video(points, year, cfg, prep=None):
         )
 
     ffmpeg_exe = find_ffmpeg()
+    enc_name, v_args = probe_h264_encoder(ffmpeg_exe, quick_draft=cfg.get("quick_draft"))
+    print(f"  Video Encoder: {enc_name}")
     ffmpeg_cmd = [
         ffmpeg_exe, "-y", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
@@ -1877,8 +2869,6 @@ def render_video(points, year, cfg, prep=None):
         "-i", "-",
     ]
     fade_out = max(0.5, total_sec - 2.5)
-    v_crf = "23" if cfg.get("quick_draft") else "17"
-    v_preset = "ultrafast" if cfg.get("quick_draft") else "medium"
     if cfg["music_file"] and sfx_wav_path:
         ffmpeg_cmd += [
             "-stream_loop", "-1", "-i", cfg["music_file"],
@@ -1887,14 +2877,14 @@ def render_video(points, year, cfg, prep=None):
             f"[1:a]volume=0.82,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5[m];"
             f"[2:a]volume=0.85[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
             "-map", "0:v", "-map", "[aout]",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
+            *v_args,
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", cfg["out_path"],
         ]
     elif cfg["music_file"]:
         ffmpeg_cmd += [
             "-stream_loop", "-1", "-i", cfg["music_file"],
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
+            *v_args,
             "-c:a", "aac", "-b:a", "192k",
             "-af", f"afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5",
             "-shortest", cfg["out_path"],
@@ -1902,44 +2892,120 @@ def render_video(points, year, cfg, prep=None):
     elif sfx_wav_path:
         ffmpeg_cmd += [
             "-i", sfx_wav_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
+            *v_args,
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", cfg["out_path"],
         ]
     else:
         ffmpeg_cmd += [
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", v_crf, "-preset", v_preset,
+            *v_args,
             cfg["out_path"],
         ]
 
-    proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    ffmpeg_log_path = os.path.join(BASE_DIR, "_temp_ffmpeg.log")
+    ffmpeg_log_f = open(ffmpeg_log_path, "wb")
+    proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=ffmpeg_log_f)
 
-    cam_lat, cam_lon, cam_zoom = points[start_idx]["lat"], points[start_idx]["lon"], smooth_zooms[start_idx]
-    cam_tlat, cam_tlon, cam_tzoom = cam_lat, cam_lon, cam_zoom
-    cam_vlat, cam_vlon, cam_vzoom = 0.0, 0.0, 0.0
-    prev_dot_lat, prev_dot_lon = cam_lat, cam_lon
-    heading_deg = 0.0
-    if start_idx + 1 < len(points):
-        heading_deg = bearing_deg(
-            points[start_idx]["lat"], points[start_idx]["lon"],
-            points[start_idx + 1]["lat"], points[start_idx + 1]["lon"],
-        )
-    car_sprite = make_car_sprite(int(round(44 * S)))
-    plane_sprite = make_airplane_sprite(int(round(58 * S)))
-    idx = start_idx
+    cached_bg_key = None
+    cached_bg_arr = None
+    car_sprite_np = np.asarray(make_car_sprite(int(round(44 * S))), dtype=np.uint8)
+    plane_sprite_np = np.asarray(make_airplane_sprite(int(round(58 * S))), dtype=np.uint8)
+
+    top_h = int(H * 0.24)
+    bot_h = int(H * 0.24)
+    top_vig_mul = np.clip(1.0 - np.linspace(185.0 / 255.0, 0.0, top_h, dtype=np.float32), 0.0, 1.0)[:, None, None]
+    bot_vig_mul = np.clip(1.0 - np.linspace(0.0, 200.0 / 255.0, bot_h, dtype=np.float32), 0.0, 1.0)[:, None, None]
+    top_vig_q = (top_vig_mul * 256.0).astype(np.uint16)
+    bot_vig_q = (bot_vig_mul * 256.0).astype(np.uint16)
+
+    credit_sprite = render_text_sprite(EOX_CREDIT, font_credit, fill=(205, 205, 205, 175), shadow_alpha=150, stroke=1, pad=4)
+
+    month_strips = {}
+    m_spacing = int(78 * S)
+    m_strip_h = int(48 * S)
+    m_start_x = (W - (len(active_months) - 1) * m_spacing) // 2
+    for active_m in list(active_months) + [None]:
+        ms_img = Image.new("RGBA", (W, m_strip_h), (0, 0, 0, 0))
+        mdraw = ImageDraw.Draw(ms_img)
+        for mi, m_num in enumerate(active_months):
+            mx = m_start_x + mi * m_spacing
+            is_cur = (m_num == active_m)
+            col = (*MONTH_COLORS[m_num - 1], 255) if is_cur else (180, 190, 205, 125)
+            txt = MONTH_ABBR[m_num - 1]
+            tb = mdraw.textbbox((0, 0), txt, font=font_month)
+            tw = tb[2] - tb[0]
+            mdraw.text((mx - tw // 2, 2), txt, font=font_month, fill=col, stroke_width=1, stroke_fill=(0, 0, 0, 145))
+            if is_cur:
+                mdraw.rounded_rectangle((mx - tw // 2, int(30 * S), mx + tw // 2, int(34 * S)), radius=2, fill=col)
+        month_strips[active_m] = np.asarray(ms_img, dtype=np.uint8)
+
+    pin_sprites = {}
+    for pl_key, info in pins.items():
+        spr = render_text_sprite(info["label"], font_pin, fill=(255, 255, 255, 250), shadow_alpha=215, stroke=max(2, int(2.5 * S)), pad=6)
+        if spr is not None:
+            pin_sprites[pl_key] = spr
+
+    osm_sprites = []
+    for lm in osm_landmarks:
+        tier = lm["tier"]
+        fnt = font_osm_city if tier == 1 else font_osm_sub
+        lbl = lm["name"].upper() if tier == 1 else lm["name"]
+        col = (225, 238, 252, 215) if tier == 1 else (195, 210, 225, 175)
+        spr = render_text_sprite(lbl, fnt, fill=col, shadow_alpha=175, stroke=max(1, int(2 * S)), pad=5)
+        if spr is not None:
+            osm_sprites.append((lm, spr))
+
+    date_cache = {}
+    place_cache = {}
+    km_cache = {}
+
+    # Precompute contiguous Hero polyline style runs
+    hero_runs = []
+    ri = 1
+    while ri < len(hero_pts):
+        m_i = int(months_arr[ri])
+        fl_i = bool(is_flight_arr[ri])
+        rj = ri
+        while rj < len(hero_pts) and int(months_arr[rj]) == m_i and bool(is_flight_arr[rj]) == fl_i:
+            rj += 1
+        hero_runs.append((ri - 1, rj, m_i, fl_i))
+        ri = rj
+
+    # Pre-warm initial & Hub tiles cleanly in parallel
+    init_clat = float(cam_track["cam_lat"][0])
+    init_clon = float(cam_track["cam_lon"][0])
+    init_czoom = float(cam_track["cam_zoom"][0])
+    try:
+        warm_coords = [(init_clat, init_clon, init_czoom)] + [(h["lat"], h["lon"], h["zoom"]) for h in hubs[:4]]
+        warm_tasks = set()
+        for wlat, wlon, wz in warm_coords:
+            zi = max(3, min(14, int(round(wz))))
+            wcx, wcy = latlon_to_world(wlat, wlon, zi)
+            tx0, tx1 = int(math.floor((wcx - W * 0.6) / 256)), int(math.floor((wcx + W * 0.6) / 256))
+            ty0, ty1 = int(math.floor((wcy - H * 0.6) / 256)), int(math.floor((wcy + H * 0.6) / 256))
+            for tx in range(tx0, tx1 + 1):
+                for ty in range(ty0, ty1 + 1):
+                    warm_tasks.add((zi, tx, ty))
+        def _warm_hub_tile(zxy):
+            s_loc = requests.Session()
+            s_loc.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+            fetch_composite_tile(zxy[0], zxy[1], zxy[2], s_loc, cfg["show_labels"])
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(_warm_hub_tile, warm_tasks))
+    except Exception:
+        pass
+
     trail = []
     pin_arrival_frame = {}
-
-    # Debounced, non-overlapping bottom-middle place ticker state
-    disp_place = simplify_place_for_ticker(points[start_idx]["place"])
+    disp_place = simplify_place_for_ticker(hero_pts[start_idx].get("place", ""))
     next_place = ""
     place_last_change_f = -999
-    place_trans_prog = 1.0  # 0..0.45 fades out old, 0.45..1.0 fades in new (ZERO overlap!)
+    place_trans_prog = 1.0
     place_trans_step = 1.0 / max(1, int(0.55 * FPS))
     min_place_hold_frames = int(1.35 * FPS)
 
     t0 = time.time()
-    first_map_rgb = render_map_bg(cam_lat, cam_lon, cam_zoom, W, H, session, cfg["show_labels"]) if intro_frames > 0 else None
+    first_map_rgb = Image.fromarray(render_map_bg(init_clat, init_clon, init_czoom, W, H, session, cfg["show_labels"])) if intro_frames > 0 else None
 
     for g_f in range(total_frames):
         if g_f < intro_frames:
@@ -1954,89 +3020,31 @@ def render_video(points, year, cfg, prep=None):
         f = g_f - intro_frames
 
         if f < main_frames:
-            target_w = min(total_w, start_w + (f / max(full_main_frames - 1, 1)) * total_w)
-            while idx < len(points) - 2 and weights[idx + 1] < target_w:
-                idx += 1
-            seg_w = max(weights[idx + 1] - weights[idx], 1e-6)
-            t = max(0.0, min(1.0, (target_w - weights[idx]) / seg_w))
-
-            dot_lat = points[idx]["lat"] + t * (points[idx + 1]["lat"] - points[idx]["lat"])
-            dot_lon = points[idx]["lon"] + t * (points[idx + 1]["lon"] - points[idx]["lon"])
-            cur_km = cum_km[idx] + t * (cum_km[idx + 1] - cum_km[idx])
-            cur_dt = points[idx]["dt"]
-            cur_place = simplify_place_for_ticker(points[idx]["place"])
-
-            target_zoom = smooth_zooms[idx] + t * (smooth_zooms[idx + 1] - smooth_zooms[idx])
-
-            v_lat = dot_lat - prev_dot_lat
-            v_lon = dot_lon - prev_dot_lon
-            step_km = haversine_km(prev_dot_lat, prev_dot_lon, dot_lat, dot_lon)
-            prev_dot_lat, prev_dot_lon = dot_lat, dot_lon
-
-            if step_km > 0.004:
-                raw_h = bearing_deg(dot_lat - v_lat, dot_lon - v_lon, dot_lat, dot_lon)
-                diff_h = ((raw_h - heading_deg + 180.0) % 360.0) - 180.0
-                heading_deg = (heading_deg + diff_h * 0.25) % 360.0
-
-            is_flying = (points[idx].get("mode") == "flight") or (points[min(idx + 1, len(points) - 1)].get("mode") == "flight")
-            is_auto_now = bool(auto_flags[idx])
-
-            if is_auto_now and idx in auto_batch_cam:
-                # Hold steady city framing during background AUTO-PLOT,
-                # gently nudging only if batch/pointer drifts toward viewport edge.
-                b_clat, b_clon, b_zoom = auto_batch_cam[idx]
-                cx_cur, cy_cur = latlon_to_world(cam_tlat, cam_tlon, cam_tzoom)
-                wx_d, wy_d = latlon_to_world(dot_lat, dot_lon, cam_tzoom)
-                off_x = abs(wx_d - cx_cur) / (W * 0.5)
-                off_y = abs(wy_d - cy_cur) / (H * 0.5)
-                if off_x > 0.72 or off_y > 0.72:
-                    cam_tlat += (dot_lat - cam_tlat) * 0.08
-                    cam_tlon += (dot_lon - cam_tlon) * 0.08
-                elif abs(b_clat - cam_tlat) > 0.15 or abs(b_clon - cam_tlon) > 0.15:
-                    cam_tlat += (b_clat - cam_tlat) * 0.03
-                    cam_tlon += (b_clon - cam_tlon) * 0.03
-                if b_zoom < cam_tzoom - 0.35:
-                    cam_tzoom += (b_zoom - cam_tzoom) * 0.03
-            else:
-                # Smooth proportional deadzone + gradual highway/flight look-ahead (zero bang-bang jerks!)
-                cx_cur, cy_cur = latlon_to_world(cam_tlat, cam_tlon, cam_zoom)
-                wx_dot, wy_dot = latlon_to_world(dot_lat, dot_lon, cam_zoom)
-                px_dot = wx_dot - cx_cur + W / 2.0
-                py_dot = wy_dot - cy_cur + H / 2.0
-
-                nx = (px_dot - W * 0.5) / (W * 0.5)
-                ny = (py_dot - H * 0.5) / (H * 0.5)
-                # Inner 44% of screen is 100% locked; smoothly ramps beyond 44%
-                ex_x = max(0.0, (abs(nx) - 0.44) / 0.56)
-                ex_y = max(0.0, (abs(ny) - 0.42) / 0.58)
-                edge_pull = min(1.0, max(ex_x, ex_y) ** 1.6)
-
-                # Smooth ramp for fast highway/flight movement (no binary step_km > 0.65 switch)
-                speed_pull = 1.0 if is_flying else min(1.0, max(0.0, (step_km - 0.35) / 1.8))
-                speed_pull = speed_pull * speed_pull * (3.0 - 2.0 * speed_pull)
-                follow_pull = max(edge_pull, speed_pull)
-
-                if follow_pull > 0.001:
-                    lead_mult = 4.5 * speed_pull
-                    max_lead_deg = 0.11 * (2.0 ** (10.5 - cam_zoom))
-                    l_lat = max(-max_lead_deg, min(max_lead_deg, v_lat * lead_mult))
-                    l_lon = max(-max_lead_deg, min(max_lead_deg, v_lon * lead_mult))
-                    cam_tlat += ((dot_lat + l_lat) - cam_tlat) * (0.14 * follow_pull)
-                    cam_tlon += ((dot_lon + l_lon) - cam_tlon) * (0.14 * follow_pull)
-
-                if abs(target_zoom - cam_tzoom) > 0.32 or is_flying or step_km > 4.0:
-                    cam_tzoom += (target_zoom - cam_tzoom) * (0.09 if (is_flying or step_km > 4.0) else 0.035)
-
-            # 2nd-order critically-damped gimbal filter (vel starts at 0, glides, settles smoothly)
-            cam_vlat = cam_vlat * 0.78 + (cam_tlat - cam_lat) * 0.055
-            cam_vlon = cam_vlon * 0.78 + (cam_tlon - cam_lon) * 0.055
-            cam_vzoom = cam_vzoom * 0.84 + (cam_tzoom - cam_zoom) * 0.025
-            cam_lat += cam_vlat
-            cam_lon += cam_vlon
-            cam_zoom += cam_vzoom
+            cam_lat = float(cam_track["cam_lat"][f])
+            cam_lon = float(cam_track["cam_lon"][f])
+            cam_zoom = float(cam_track["cam_zoom"][f])
+            dot_lat = float(cam_track["dot_lat"][f])
+            dot_lon = float(cam_track["dot_lon"][f])
+            heading_deg = float(cam_track["headings"][f])
+            is_flying_now = bool(cam_track["is_fly"][f])
+            idx = int(cam_track["h_idx"][f])
+            t = float(cam_track["h_t"][f])
+            cur_w = float(cam_track["h_w"][f])
             drawn_upto = idx
 
-            # Debounced place transition (only switch after holding current main area >= 1.35s)
+            cur_ts = hero_pts[idx]["ts"] + t * (hero_pts[idx + 1]["ts"] - hero_pts[idx]["ts"])
+            cur_dt = datetime.fromtimestamp(cur_ts, tz=hero_pts[idx]["dt"].tzinfo)
+            cur_place = simplify_place_for_ticker(hero_pts[idx].get("place", ""))
+
+            hero_km_now = h_cum_km[idx] + t * (h_cum_km[idx + 1] - h_cum_km[idx])
+            bg_km_now = 0.0
+            for lp in bg_loops:
+                if cur_w > lp["reveal_w"]:
+                    lp_p = min(1.0, (cur_w - lp["reveal_w"]) / lp["reveal_dur"])
+                    bg_km_now += lp["km"] * lp_p
+            cur_km = hero_km_now + bg_km_now
+
+            # Debounced place transition
             if cur_place and cur_place != disp_place and place_trans_prog >= 1.0 and (f - place_last_change_f) >= min_place_hold_frames:
                 next_place = cur_place
                 place_trans_prog = 0.0
@@ -2047,167 +3055,223 @@ def render_video(points, year, cfg, prep=None):
                     disp_place = next_place
                     next_place = ""
         else:
-            ot = (f - main_frames) / max(outro_frames - 1, 1)
-            ease = 1 - (1 - ot) ** 3
-            # Zoom out first, then pan smoothly to full-route center (avoids flying across street zoom)
-            zoom_pull = 0.08 + 0.14 * ease
-            pan_pull = (0.02 + 0.12 * (ease ** 1.6))
-            cam_tzoom += (outro_zoom - cam_tzoom) * zoom_pull
-            cam_tlat += (all_clat - cam_tlat) * pan_pull
-            cam_tlon += (all_clon - cam_tlon) * pan_pull
-            cam_vlat = cam_vlat * 0.76 + (cam_tlat - cam_lat) * 0.07
-            cam_vlon = cam_vlon * 0.76 + (cam_tlon - cam_lon) * 0.07
-            cam_vzoom = cam_vzoom * 0.78 + (cam_tzoom - cam_zoom) * 0.06
-            cam_lat += cam_vlat
-            cam_lon += cam_vlon
-            cam_zoom += cam_vzoom
-            dot_lat, dot_lon = points[-1]["lat"], points[-1]["lon"]
+            of = f - main_frames
+            cam_lat = float(cam_track["out_lat"][of])
+            cam_lon = float(cam_track["out_lon"][of])
+            cam_zoom = float(cam_track["out_zoom"][of])
+            dot_lat, dot_lon = hero_pts[-1]["lat"], hero_pts[-1]["lon"]
+            heading_deg = float(cam_track["headings"][-1]) if main_frames > 0 else 0.0
+            is_flying_now = False
+            cur_w = total_w + 999.0
             cur_km = total_km
-            cur_dt = points[-1]["dt"]
-            drawn_upto = len(points) - 1
+            cur_dt = all_points[-1]["dt"]
+            drawn_upto = len(hero_pts) - 1
 
         trail.append((dot_lat, dot_lon))
-        if len(trail) > 20:
+        if len(trail) > 18:
             trail.pop(0)
 
-        frame = render_map_bg(cam_lat, cam_lon, cam_zoom, W, H, session, cfg["show_labels"]).convert("RGBA")
-        route_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        route_mid = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        route_hot = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        h_draw = ImageDraw.Draw(route_halo)
-        m_draw = ImageDraw.Draw(route_mid)
-        hot_draw = ImageDraw.Draw(route_hot)
+        bg_key = (round(cam_lat, 5), round(cam_lon, 5), round(cam_zoom, 4))
+        if bg_key != cached_bg_key or cached_bg_arr is None:
+            cached_bg_arr = render_map_bg(cam_lat, cam_lon, cam_zoom, W, H, session, cfg["show_labels"])
+            cached_bg_key = bg_key
+        frame = cached_bg_arr.copy()
 
         cx, cy = latlon_to_world(cam_lat, cam_lon, cam_zoom)
+        z_scale = 2.0 ** cam_zoom
 
         def to_px(lat, lon):
             wx, wy = latlon_to_world(lat, lon, cam_zoom)
-            return (wx - cx + W / 2.0, wy - cy + H / 2.0)
+            return (wx - cx + W * 0.5, wy - cy + H * 0.5)
 
-        w_halo = max(6, int(16 * S))
-        w_mid = max(3, int(6 * S))
-        w_hot = max(1, int(2 * S))
+        w_halo_q = max(2, int(round(3.5 * S)))
+        w_mid = max(3, int(round(5.5 * S)))
+        w_hot = max(1, int(round(2.0 * S)))
+        w_auto = max(2, int(round(3.0 * S)))
 
-        for i in range(1, drawn_upto + 1):
-            p1, p2 = points[i - 1], points[i]
-            x1, y1 = to_px(p1["lat"], p1["lon"])
-            x2, y2 = to_px(p2["lat"], p2["lon"])
-            if max(x1, x2) < -60 or min(x1, x2) > W + 60 or max(y1, y2) < -60 or min(y1, y2) > H + 60:
+        W_q, H_q = max(64, W // 4), max(64, H // 4)
+        halo_q = np.zeros((H_q, W_q, 3), dtype=np.uint8)
+
+        # --- PASS 1: DECOUPLED BACKGROUND AUTO-PLOT BLOOMS (never moves car or camera!) ---
+        auto_buf = None
+        bloom_tips = []
+        for lp in bg_loops:
+            if cur_w < lp["reveal_w"]:
+                break
+            prog = min(1.0, (cur_w - lp["reveal_w"]) / lp["reveal_dur"])
+            ease_p = prog if prog >= 1.0 else (prog * prog * (3.0 - 2.0 * prog))
+            px_l = lp["wx0"] * z_scale - cx + W * 0.5
+            py_l = lp["wy0"] * z_scale - cy + H * 0.5
+            k_end = len(px_l) if prog >= 1.0 else max(2, int(round(2 + (len(px_l) - 2) * ease_p)))
+            pts_l = np.column_stack((np.rint(px_l[:k_end]), np.rint(py_l[:k_end]))).astype(np.int32)
+            if pts_l[:, 0].max() < -60 or pts_l[:, 0].min() > W + 60 or pts_l[:, 1].max() < -60 or pts_l[:, 1].min() > H + 60:
                 continue
-            seg_is_flight = (p2.get("mode") == "flight")
-            seg_is_auto = bool(auto_flags[i])
-            col = (140, 235, 255) if seg_is_flight else MONTH_COLORS[p2["dt"].month - 1]
-            age = drawn_upto - i
-            recent = (f >= main_frames) or (age < 240)
-            if seg_is_flight:
-                h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 110 if recent else 45), width=w_halo)
-                if i % 2 == 1:
-                    m_draw.line([(x1, y1), (x2, y2)], fill=(220, 248, 255, 235 if recent else 125), width=max(2, int(4 * S)))
-            elif seg_is_auto:
-                # Subtle background auto-plotted routes (softer than pointer-followed key routes)
-                h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 62 if recent else 35), width=max(4, int(10 * S)))
-                m_draw.line([(x1, y1), (x2, y2)], fill=(*col, 145 if recent else 90), width=max(2, int(3.5 * S)))
+            if auto_buf is None:
+                auto_buf = frame.copy()
+            col = MONTH_COLORS[lp["month"]]
+            is_blooming = (prog < 1.0) and (f < main_frames)
+            h_gain = 0.28 if is_blooming else 0.13
+            h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
+            pts_lq = np.column_stack((np.rint(px_l[:k_end] * 0.25), np.rint(py_l[:k_end] * 0.25))).astype(np.int32)
+            cv2.polylines(halo_q, [pts_lq], False, h_col, max(1, w_halo_q - 1), cv2.LINE_AA)
+            b_col = (min(255, col[0] + 65), min(255, col[1] + 65), min(255, col[2] + 65)) if is_blooming else col
+            cv2.polylines(auto_buf, [pts_l], False, b_col, w_auto, cv2.LINE_AA)
+            if is_blooming:
+                bloom_tips.append((int(pts_l[-1, 0]), int(pts_l[-1, 1])))
+
+        if auto_buf is not None:
+            cv2.addWeighted(frame, 0.56, auto_buf, 0.44, 0, dst=frame)
+        for tx_b, ty_b in bloom_tips:
+            if 0 <= tx_b < W and 0 <= ty_b < H:
+                cv2.circle(frame, (tx_b, ty_b), max(2, int(round(3.8 * S))), (215, 245, 255), -1, cv2.LINE_AA)
+
+        # --- PASS 2: HERO TRACK (vivid glowing Car & Airplane routes) ---
+        n_drawn = drawn_upto + 1
+        px_arr = wx0_arr[:n_drawn] * z_scale - cx + W * 0.5
+        py_arr = wy0_arr[:n_drawn] * z_scale - cy + H * 0.5
+        pts_int = np.column_stack((np.rint(px_arr), np.rint(py_arr))).astype(np.int32)
+        pts_q = np.column_stack((np.rint(px_arr * 0.25), np.rint(py_arr * 0.25))).astype(np.int32)
+
+        for r0, r1, m_i, fl_i in hero_runs:
+            if r0 >= n_drawn - 1:
+                break
+            e_idx = min(r1 + 1, n_drawn)
+            if e_idx - r0 < 2:
+                continue
+            seg_pts = pts_int[r0:e_idx]
+            if seg_pts[:, 0].max() < -60 or seg_pts[:, 0].min() > W + 60 or seg_pts[:, 1].max() < -60 or seg_pts[:, 1].min() > H + 60:
+                continue
+            col = (140, 235, 255) if fl_i else MONTH_COLORS[m_i]
+            recent = (f >= main_frames) or ((drawn_upto - e_idx) < 160)
+            if fl_i:
+                h_gain = 0.48 if recent else 0.22
+                h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
+                cv2.polylines(halo_q, [pts_q[r0:e_idx]], False, h_col, w_halo_q, cv2.LINE_AA)
+                f_col = (220, 248, 255) if recent else (130, 185, 205)
+                fw = max(2, int(round(4.0 * S)))
+                for k_f in range(0, len(seg_pts) - 1, 2):
+                    cv2.line(frame, tuple(seg_pts[k_f]), tuple(seg_pts[k_f + 1]), f_col, fw, cv2.LINE_AA)
             else:
-                h_draw.line([(x1, y1), (x2, y2)], fill=(*col, 130 if recent else 55), width=w_halo)
-                m_draw.line([(x1, y1), (x2, y2)], fill=(*col, 245 if recent else 130), width=w_mid)
-                if recent and (f >= main_frames or age < 110):
-                    hot_col = (min(255, col[0] + 120), min(255, col[1] + 120), min(255, col[2] + 120), 215)
-                    hot_draw.line([(x1, y1), (x2, y2)], fill=hot_col, width=w_hot)
+                h_gain = 0.55 if recent else 0.25
+                h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
+                cv2.polylines(halo_q, [pts_q[r0:e_idx]], False, h_col, w_halo_q, cv2.LINE_AA)
+                b_col = col if recent else (int(col[0] * 0.65), int(col[1] * 0.65), int(col[2] * 0.65))
+                cv2.polylines(frame, [seg_pts], False, b_col, w_mid, cv2.LINE_AA)
+                if recent and (f >= main_frames or (drawn_upto - e_idx) < 90):
+                    hot_col = (min(255, col[0] + 125), min(255, col[1] + 125), min(255, col[2] + 125))
+                    cv2.polylines(frame, [seg_pts[-min(len(seg_pts), 90):]], False, hot_col, w_hot, cv2.LINE_AA)
 
         if f < main_frames:
-            sx, sy = to_px(points[drawn_upto]["lat"], points[drawn_upto]["lon"])
+            sx, sy = int(round(px_arr[drawn_upto])), int(round(py_arr[drawn_upto]))
             dx, dy = to_px(dot_lat, dot_lon)
+            dx_i, dy_i = int(round(dx)), int(round(dy))
             col = MONTH_COLORS[cur_dt.month - 1]
-            h_draw.line([(sx, sy), (dx, dy)], fill=(*col, 175), width=w_halo + 2)
-            m_draw.line([(sx, sy), (dx, dy)], fill=(*col, 255), width=w_mid + 1)
-            hot_draw.line([(sx, sy), (dx, dy)], fill=(255, 255, 255, 245), width=w_hot + 1)
+            cv2.line(halo_q, (int(round(sx * 0.25)), int(round(sy * 0.25))), (int(round(dx * 0.25)), int(round(dy * 0.25))), (int(col[0] * 0.65), int(col[1] * 0.65), int(col[2] * 0.65)), w_halo_q + 1, cv2.LINE_AA)
+            cv2.line(frame, (sx, sy), (dx_i, dy_i), col, w_mid + 1, cv2.LINE_AA)
+            cv2.line(frame, (sx, sy), (dx_i, dy_i), (255, 255, 255), w_hot + 1, cv2.LINE_AA)
         else:
             dx, dy = to_px(dot_lat, dot_lon)
 
-        frame = Image.alpha_composite(frame, route_halo.filter(ImageFilter.GaussianBlur(max(3, int(7 * S)))))
-        frame = Image.alpha_composite(frame, route_mid)
-        frame = Image.alpha_composite(frame, route_hot)
+        halo_q = cv2.GaussianBlur(halo_q, (0, 0), max(1.0, 2.0 * S))
+        halo_up = cv2.resize(halo_q, (W, H), interpolation=cv2.INTER_LINEAR)
+        cv2.add(frame, halo_up, dst=frame)
 
-        # --- LAYER: VISITED PINS (priority) + NEARBY OSM CITIES/LANDMARKS (collision-checked) ---
+        # --- LAYER: VISITED PINS + NEARBY OSM CITIES/LANDMARKS ---
         placed_boxes = []
-        pin_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        pdraw = ImageDraw.Draw(pin_layer)
+        drawn_pin_names = set()
+        drawn_pin_pts = []
+        is_outro = (f >= main_frames)
+        min_outro_pin_sep = 46.0 * S
+        bot_lbl_limit = H - (375.0 if is_outro else 255.0) * S
 
-        # 1. Visited destination pins with ripples (drawn first so they always win label space)
         for pl_key, info in pins.items():
-            if drawn_upto >= info["hit_idx"]:
+            pw_hit = pin_hit_w.get(pl_key, 1e18)
+            if cur_w >= pw_hit:
                 if pl_key not in pin_arrival_frame:
                     pin_arrival_frame[pl_key] = f
                 px, py = to_px(info["lat"], info["lon"])
                 if 35 * S < px < W - 35 * S and 255 * S < py < H - 255 * S:
+                    px_i, py_i = int(round(px)), int(round(py))
                     elapsed_f = f - pin_arrival_frame[pl_key]
 
                     burst_len = int(1.5 * FPS)
                     if elapsed_f < burst_len:
                         prog = elapsed_f / burst_len
                         ease_r = 1 - (1 - prog) ** 2.4
-                        rr = (8 + 74 * ease_r) * S
-                        ra = int(235 * (1 - prog) ** 1.4)
-                        pdraw.ellipse((px - rr, py - rr, px + rr, py + rr), outline=(255, 232, 130, ra), width=max(2, int(3 * S)))
+                        rr = max(2, int(round((8 + 74 * ease_r) * S)))
+                        w_r = max(2, int(round(3 * S)))
+                        ra = (1.0 - prog) ** 1.4
+                        rc = (int(255 * ra + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 0] * (1-ra)),
+                              int(232 * ra + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 1] * (1-ra)),
+                              int(130 * ra + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 2] * (1-ra)))
+                        cv2.circle(frame, (px_i, py_i), rr, rc, w_r, cv2.LINE_AA)
 
                     cycle_len = int(3.6 * FPS)
                     c_prog = (elapsed_f % cycle_len) / int(1.6 * FPS)
                     if c_prog < 1.0:
-                        rr2 = (8 + 44 * (1 - (1 - c_prog) ** 2)) * S
-                        ra2 = int(150 * (1 - c_prog) ** 1.5)
-                        pdraw.ellipse((px - rr2, py - rr2, px + rr2, py + rr2), outline=(255, 255, 255, ra2), width=max(1, int(2 * S)))
+                        rr2 = max(2, int(round((8 + 44 * (1 - (1 - c_prog) ** 2)) * S)))
+                        ra2 = 0.55 * ((1.0 - c_prog) ** 1.5)
+                        rc2 = (int(255 * ra2 + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 0] * (1-ra2)),
+                               int(255 * ra2 + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 1] * (1-ra2)),
+                               int(255 * ra2 + frame[min(H-1,max(0,py_i)), min(W-1,max(0,px_i)), 2] * (1-ra2)))
+                        cv2.circle(frame, (px_i, py_i), rr2, rc2, max(1, int(round(2 * S))), cv2.LINE_AA)
 
-                    pdraw.ellipse((px - 6 * S, py - 6 * S, px + 6 * S, py + 6 * S), fill=(255, 224, 102, 250), outline=(255, 255, 255, 230), width=max(1, int(2 * S)))
+                    cr = max(3, int(round(6 * S)))
+                    cv2.circle(frame, (px_i, py_i), cr + max(1, int(round(1.5 * S))), (255, 255, 255), -1, cv2.LINE_AA)
+                    cv2.circle(frame, (px_i, py_i), cr, (255, 224, 102), -1, cv2.LINE_AA)
 
-                    # Try 4 anchor positions (right, left, above, below) so visited places aren't dropped
-                    tb0 = pdraw.textbbox((0, 0), info["label"], font=font_pin)
-                    tw_p, th_p = tb0[2] - tb0[0], tb0[3] - tb0[1]
-                    candidates = [
-                        (px + 13 * S, py - th_p * 0.5),
-                        (px - 13 * S - tw_p, py - th_p * 0.5),
-                        (px - tw_p * 0.5, py - 14 * S - th_p),
-                        (px - tw_p * 0.5, py + 12 * S),
-                    ]
-                    for tx, ty in candidates:
-                        if tx < 20 * S or tx + tw_p > W - 20 * S:
-                            continue
-                        tb = pdraw.textbbox((tx, ty), info["label"], font=font_pin)
-                        if not any(boxes_overlap(tb, b, pad=int(12 * S)) for b in placed_boxes):
-                            pdraw.text((tx, ty), info["label"], font=font_pin, fill=(255, 255, 255, 250), stroke_width=max(2, int(2.5 * S)), stroke_fill=(0, 0, 0, 215))
-                            placed_boxes.append(tb)
-                            break
+                    if py > bot_lbl_limit:
+                        continue
+                    if is_outro and any(math.hypot(px - op[0], py - op[1]) < min_outro_pin_sep for op in drawn_pin_pts):
+                        continue
+                    drawn_pin_pts.append((px, py))
 
-        # 2. Nearby major cities / towns / airports from OpenStreetMap (even if not visited)
-        if osm_landmarks:
+                    spr = pin_sprites.get(pl_key)
+                    if spr is not None:
+                        sh, sw = spr.shape[:2]
+                        for tx, ty in [
+                            (px + 10 * S, py - sh * 0.5),
+                            (px - 10 * S - sw, py - sh * 0.5),
+                            (px - sw * 0.5, py - 10 * S - sh),
+                            (px - sw * 0.5, py + 8 * S),
+                        ]:
+                            if tx < 14 * S or tx + sw > W - 14 * S or ty + sh > bot_lbl_limit:
+                                continue
+                            tb = (tx, ty, tx + sw, ty + sh)
+                            if not any(boxes_overlap(tb, b, pad=int(4 * S)) for b in placed_boxes):
+                                alpha_blend_roi(frame, spr, tx, ty)
+                                placed_boxes.append(tb)
+                                drawn_pin_names.add(info["label"].strip().lower())
+                                break
+
+        if osm_sprites:
             osm_drawn = 0
-            for lm in osm_landmarks:
+            for lm, spr in osm_sprites:
+                if lm["name"].strip().lower() in drawn_pin_names:
+                    continue
                 tier = lm["tier"]
                 if tier == 2 and cam_zoom < 7.8:
                     continue
                 if tier == 3 and cam_zoom < 11.2:
                     continue
                 px, py = to_px(lm["lat"], lm["lon"])
-                if not (40 * S < px < W - 40 * S and 255 * S < py < H - 255 * S):
+                if not (40 * S < px < W - 40 * S and 255 * S < py < bot_lbl_limit):
                     continue
-                fnt = font_osm_city if tier == 1 else font_osm_sub
-                lbl = lm["name"].upper() if tier == 1 else lm["name"]
-                tb0 = pdraw.textbbox((0, 0), lbl, font=fnt)
-                tw_o, th_o = tb0[2] - tb0[0], tb0[3] - tb0[1]
-                # Center label cleanly above the city/airport dot, with below/right fallback
+                sh, sw = spr.shape[:2]
                 placed_lm = False
                 for ox, oy in [
-                    (px - tw_o * 0.5, py - 10 * S - th_o),
-                    (px - tw_o * 0.5, py + 8 * S),
-                    (px + 9 * S, py - th_o * 0.5),
+                    (px - sw * 0.5, py - 6 * S - sh),
+                    (px - sw * 0.5, py + 6 * S),
+                    (px + 8 * S, py - sh * 0.5),
                 ]:
-                    if ox < 20 * S or ox + tw_o > W - 20 * S:
+                    if ox < 14 * S or ox + sw > W - 14 * S or oy + sh > bot_lbl_limit:
                         continue
-                    tb = pdraw.textbbox((ox, oy), lbl, font=fnt)
-                    if not any(boxes_overlap(tb, b, pad=int(12 * S)) for b in placed_boxes):
-                        dot_r = 3.5 * S if tier == 1 else 2.5 * S
-                        pdraw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=(215, 232, 250, 210), outline=(0, 0, 0, 160), width=1)
-                        col = (225, 238, 252, 215) if tier == 1 else (195, 210, 225, 175)
-                        pdraw.text((ox, oy), lbl, font=fnt, fill=col, stroke_width=max(1, int(2 * S)), stroke_fill=(0, 0, 0, 175))
+                    tb = (ox, oy, ox + sw, oy + sh)
+                    if not any(boxes_overlap(tb, b, pad=int(4 * S)) for b in placed_boxes):
+                        dot_r = max(2, int(round((3.5 if tier == 1 else 2.5) * S)))
+                        cv2.circle(frame, (int(round(px)), int(round(py))), dot_r + 1, (20, 24, 30), -1, cv2.LINE_AA)
+                        cv2.circle(frame, (int(round(px)), int(round(py))), dot_r, (215, 232, 250), -1, cv2.LINE_AA)
+                        alpha_blend_roi(frame, spr, ox, oy)
                         placed_boxes.append(tb)
                         placed_lm = True
                         break
@@ -2216,64 +3280,50 @@ def render_video(points, year, cfg, prep=None):
                     if osm_drawn >= 16:
                         break
 
-        frame = Image.alpha_composite(frame, pin_layer)
+        # Hero comet trail + Car / Airplane sprite (always smooth, never enters AUTO-PLOT loops!)
+        if f < main_frames and len(trail) > 1:
+            for ti, (tlat, tlon) in enumerate(trail[:-1]):
+                tx, ty = to_px(tlat, tlon)
+                frac = (ti + 1) / len(trail)
+                rad = max(2, int(round((1.5 + 4.5 * frac) * S)))
+                w_val = int(150 + 105 * (frac ** 2))
+                cv2.circle(frame, (int(round(tx)), int(round(ty))), rad, (w_val, w_val, w_val), -1, cv2.LINE_AA)
 
-        is_auto_plot_now = (f < main_frames) and bool(auto_flags[idx])
-        is_flying_now = (f < main_frames) and (
-            points[idx].get("mode") == "flight" or points[min(idx + 1, len(points) - 1)].get("mode") == "flight"
-        )
+        icon_base = plane_sprite_np if is_flying_now else car_sprite_np
+        rot_icon = rotate_rgba_cv(icon_base, -heading_deg)
+        alpha_blend_roi(frame, rot_icon, dx - rot_icon.shape[1] * 0.5, dy - rot_icon.shape[0] * 0.5)
 
-        # Comet trail + Car / Airplane pointer symbol (hidden during subtle auto-plot montage)
-        if not is_auto_plot_now:
-            dot_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ddraw = ImageDraw.Draw(dot_layer)
-            if f < main_frames and len(trail) > 1:
-                for ti, (tlat, tlon) in enumerate(trail[:-1]):
-                    tx, ty = to_px(tlat, tlon)
-                    frac = (ti + 1) / len(trail)
-                    rad = max(2, int((2 + 6 * frac) * S))
-                    ddraw.ellipse((tx - rad, ty - rad, tx + rad, ty + rad), fill=(255, 255, 255, int(130 * (frac ** 2))))
-            frame = Image.alpha_composite(frame, dot_layer.filter(ImageFilter.GaussianBlur(max(2, int(7 * S)))))
+        # Fast top/bottom vignette attenuation (< 0.4 ms)
+        frame[:top_h] = ((frame[:top_h].astype(np.uint16) * top_vig_q) >> 8).astype(np.uint8)
+        frame[H - bot_h:] = ((frame[H - bot_h:].astype(np.uint16) * bot_vig_q) >> 8).astype(np.uint8)
 
-            icon_base = plane_sprite if is_flying_now else car_sprite
-            rot_icon = icon_base.rotate(-heading_deg, resample=Image.BICUBIC, expand=True)
-            ix = int(round(dx - rot_icon.width / 2.0))
-            iy = int(round(dy - rot_icon.height / 2.0))
-            frame.alpha_composite(rot_icon, (ix, iy))
-        elif f < main_frames:
-            # Subtle soft spark at the leading edge while routes auto-plot by date/time
-            spark = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            sr = 10 * S
-            ImageDraw.Draw(spark).ellipse((dx - sr, dy - sr, dx + sr, dy + sr), fill=(255, 255, 255, 165))
-            frame = Image.alpha_composite(frame, spark.filter(ImageFilter.GaussianBlur(max(2, int(5 * S)))))
+        # Cached Date + KM + Month Strip HUD
+        date_str = cur_dt.strftime("%B %d, %Y").upper()
+        dspr = date_cache.get(date_str)
+        if dspr is None:
+            dspr = render_text_sprite(date_str, font_date, fill=(205, 230, 255, 255), shadow_alpha=215, stroke=max(1, int(2 * S)))
+            date_cache[date_str] = dspr
+        if dspr is not None:
+            alpha_blend_roi(frame, dspr, (W - dspr.shape[1]) // 2, int(76 * S) - 12)
 
-        frame = Image.alpha_composite(frame, vignette)
+        km_str = f"{int(round(cur_km)):,} KM"
+        kspr = km_cache.get(km_str)
+        if kspr is None:
+            kspr = render_text_sprite(km_str, font_km, fill=(255, 255, 255, 255), shadow_alpha=215, stroke=max(1, int(2 * S)))
+            if len(km_cache) < 2000:
+                km_cache[km_str] = kspr
+        if kspr is not None:
+            alpha_blend_roi(frame, kspr, (W - kspr.shape[1]) // 2, int(116 * S) - 12)
 
-        # Top-Middle HUD: Date + Whole-Number KM + Month Strip (frameless)
-        frame = draw_centered_shadow_text(frame, int(76 * S), cur_dt.strftime("%B %d, %Y").upper(), font_date, fill=(205, 230, 255, 255), stroke=max(1, int(2 * S)))
-        frame = draw_centered_shadow_text(frame, int(116 * S), f"{int(round(cur_km)):,} KM", font_km, fill=(255, 255, 255, 255), stroke=max(1, int(2 * S)))
+        ms_key = cur_dt.month if (f < main_frames) else None
+        alpha_blend_roi(frame, month_strips[ms_key], 0, int(216 * S))
 
-        mdraw = ImageDraw.Draw(frame)
-        m_spacing = int(78 * S)
-        start_x = (W - (len(active_months) - 1) * m_spacing) // 2
-        my = int(218 * S)
-        for mi, m_num in enumerate(active_months):
-            mx = start_x + mi * m_spacing
-            is_cur = (m_num == cur_dt.month) and (f < main_frames)
-            col = (*MONTH_COLORS[m_num - 1], 255) if is_cur else (180, 190, 205, 125)
-            txt = MONTH_ABBR[m_num - 1]
-            tb = mdraw.textbbox((0, 0), txt, font=font_month)
-            tw = tb[2] - tb[0]
-            mdraw.text((mx - tw // 2, my), txt, font=font_month, fill=col, stroke_width=1, stroke_fill=(0, 0, 0, 140))
-            if is_cur:
-                mdraw.rounded_rectangle((mx - tw // 2, my + int(28 * S), mx + tw // 2, my + int(32 * S)), radius=2, fill=col)
-
-        # Opening subtitle below month strip (only if black-screen intro was turned off)
         if not cfg.get("use_intro_outro") and f < int(3.8 * FPS):
-            alpha = int(255 * min(1.0, (3.8 * FPS - f) / (0.9 * FPS)))
-            frame = draw_centered_shadow_text(frame, int(272 * S), cfg["tagline"].upper(), font_tag, fill=(225, 240, 255, alpha), shadow_alpha=int(alpha * 0.85), stroke=max(1, int(2 * S)))
+            a_tag = int(255 * min(1.0, (3.8 * FPS - f) / (0.9 * FPS)))
+            tspr = render_text_sprite(cfg["tagline"].upper(), font_tag, fill=(225, 240, 255, a_tag), shadow_alpha=int(a_tag * 0.85), stroke=max(1, int(2 * S)))
+            if tspr is not None:
+                alpha_blend_roi(frame, tspr, (W - tspr.shape[1]) // 2, int(272 * S) - 12)
 
-        # Bottom-Middle Live Location (clean fade-out -> fade-in, ZERO overlap) OR Outro Stats
         if f < main_frames:
             if disp_place:
                 if place_trans_prog < 0.45:
@@ -2287,33 +3337,59 @@ def render_video(points, year, cfg, prep=None):
                     a_p = 255
                     y_p = H - int(205 * S)
                 if a_p > 6:
-                    frame = draw_centered_shadow_text(frame, y_p, disp_place.upper(), font_place, fill=(255, 255, 255, a_p), shadow_alpha=int(a_p * 0.85), stroke=max(1, int(2 * S)))
+                    a_q = (a_p // 8) * 8
+                    pkey = (disp_place.upper(), a_q)
+                    pspr = place_cache.get(pkey)
+                    if pspr is None:
+                        pspr = render_text_sprite(disp_place.upper(), font_place, fill=(255, 255, 255, a_p), shadow_alpha=int(a_p * 0.85), stroke=max(1, int(2 * S)))
+                        if len(place_cache) < 256:
+                            place_cache[pkey] = pspr
+                    if pspr is not None:
+                        alpha_blend_roi(frame, pspr, (W - pspr.shape[1]) // 2, y_p - 12)
         else:
             fade_in = min(1.0, (f - main_frames) / max(1.1 * FPS, 1))
             a = int(255 * fade_in)
-            frame = draw_centered_shadow_text(frame, H - int(320 * S), f"{year} TRAVEL RECAP", font_date, fill=(200, 230, 255, a), shadow_alpha=int(a * 0.85))
-            summary = f"{int(round(total_km)):,} KM  •  {len(unique_places)} AREAS VISITED" if unique_places else f"{int(round(total_km)):,} KM TRAVELED"
-            frame = draw_centered_shadow_text(frame, H - int(265 * S), summary, font_stat_val, fill=(255, 255, 255, a), shadow_alpha=int(a * 0.85))
-            frame = draw_centered_shadow_text(frame, H - int(195 * S), f"FARTHEST DESTINATION: {farthest_label.upper()}", font_stat_lbl, fill=(225, 235, 245, a), shadow_alpha=int(a * 0.85))
+            if a > 4:
+                s1 = render_text_sprite(f"{year} TRAVEL RECAP", font_date, fill=(200, 230, 255, a), shadow_alpha=int(a * 0.85))
+                summary = f"{int(round(total_km)):,} KM  •  {len(unique_places)} AREAS VISITED" if unique_places else f"{int(round(total_km)):,} KM TRAVELED"
+                s2 = render_text_sprite(summary, font_stat_val, fill=(255, 255, 255, a), shadow_alpha=int(a * 0.85))
+                s3 = render_text_sprite(f"FARTHEST DESTINATION: {farthest_label.upper()}", font_stat_lbl, fill=(225, 235, 245, a), shadow_alpha=int(a * 0.85))
+                if s1 is not None:
+                    alpha_blend_roi(frame, s1, (W - s1.shape[1]) // 2, H - int(320 * S) - 12)
+                if s2 is not None:
+                    alpha_blend_roi(frame, s2, (W - s2.shape[1]) // 2, H - int(265 * S) - 12)
+                if s3 is not None:
+                    alpha_blend_roi(frame, s3, (W - s3.shape[1]) // 2, H - int(195 * S) - 12)
 
-        ImageDraw.Draw(frame).text((int(24 * S), H - int(36 * S)), EOX_CREDIT, font=font_credit, fill=(205, 205, 205, 165))
-
-        out_rgb = frame.convert("RGB")
+        if credit_sprite is not None:
+            alpha_blend_roi(frame, credit_sprite, int(24 * S) - 4, H - int(36 * S) - 4)
 
         if cfg.get("use_intro_outro") and f >= main_frames:
-            fade_frames = int(1.2 * FPS)
+            fade_frames = min(int(1.2 * FPS), max(1, int(outro_frames * 0.35)))
             rem = (main_frames + outro_frames - 1) - f
             if rem < fade_frames:
                 blk_amt = 1.0 - (rem / max(fade_frames, 1))
-                out_rgb = Image.blend(out_rgb, black_img, blk_amt * blk_amt)
+                keep_f = max(0.0, 1.0 - blk_amt * blk_amt)
+                frame = (frame.astype(np.float32) * keep_f).astype(np.uint8)
 
-        proc.stdin.write(out_rgb.tobytes())
+        try:
+            proc.stdin.write(frame.tobytes())
+        except BrokenPipeError:
+            print(f"\n  FFmpeg exited early at frame {g_f + 1}/{total_frames}.")
+            break
         if g_f % 5 == 0 or g_f == total_frames - 1:
             print_progress(g_f + 1, total_frames, t0, prefix="Rendering ")
 
     print("\n\n[Step 4/4] Finalizing MP4 encoding...")
-    proc.stdin.close()
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
     proc.wait()
+    try:
+        ffmpeg_log_f.close()
+    except Exception:
+        pass
     if sfx_wav_path and os.path.exists(sfx_wav_path):
         try:
             os.remove(sfx_wav_path)
@@ -2321,11 +3397,24 @@ def render_video(points, year, cfg, prep=None):
             pass
 
     if proc.returncode == 0:
+        if os.path.exists(ffmpeg_log_path):
+            try:
+                os.remove(ffmpeg_log_path)
+            except Exception:
+                pass
         size_mb = os.path.getsize(cfg["out_path"]) / (1024 * 1024)
         print(f"  Done! Saved: {cfg['out_path']} ({size_mb:.1f} MB)")
         print(f"  Total time : {fmt_eta(time.time() - t0)}\n")
     else:
         print("  FFmpeg encountered an error while finalizing the video.")
+        if os.path.exists(ffmpeg_log_path):
+            try:
+                with open(ffmpeg_log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    err_txt = lf.read().strip()
+                if err_txt:
+                    print("  FFmpeg stderr:\n" + err_txt[-1500:])
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

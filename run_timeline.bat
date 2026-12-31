@@ -39,11 +39,11 @@ if not defined PY (
 )
 
 :: 2. Auto-install required packages if missing
-"%PY%" -c "import numpy, PIL, requests, imageio_ffmpeg" >nul 2>nul
+"%PY%" -c "import numpy, PIL, requests, imageio_ffmpeg, cv2" >nul 2>nul
 if %ERRORLEVEL% NEQ 0 (
     echo Installing required components ^(one-time setup^)...
     "%PY%" -m pip install --upgrade pip >nul 2>nul
-    "%PY%" -m pip install numpy pillow requests imageio-ffmpeg
+    "%PY%" -m pip install numpy pillow requests imageio-ffmpeg opencv-python
     if %ERRORLEVEL% NEQ 0 (
         echo [ERROR] Failed to install required Python libraries. Check your internet connection.
         pause
