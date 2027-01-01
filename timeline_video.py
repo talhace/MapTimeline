@@ -43,7 +43,7 @@ EOX_CREDIT = (
     "(Copernicus 2024) | Labels: Esri & OpenStreetMap"
 )
 
-GAP_THRESHOLD_KM = 2.5
+GAP_THRESHOLD_KM = 4.5
 
 MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 MONTH_COLORS = [
@@ -60,6 +60,33 @@ MONTH_COLORS = [
     (32, 201, 151),  # Nov
     (59, 201, 219),  # Dec
 ]
+
+# Dynamic vibrant neon stops cycled smoothly along the journey (independent of month!)
+NEON_PALETTE = [
+    (0, 238, 255),   # Electric Cyan
+    (72, 155, 255),  # Neon Sky Blue
+    (170, 105, 255), # Electric Violet
+    (255, 75, 185),  # Hot Magenta
+    (255, 118, 82),  # Neon Coral
+    (255, 208, 52),  # Solar Gold
+    (72, 245, 165),  # Neon Mint
+    (28, 226, 218),  # Aqua Neon
+]
+
+
+def neon_color_at(phase_val):
+    """Smoothly interpolate vibrant neon RGB along a continuous phase value."""
+    n = len(NEON_PALETTE)
+    p = (phase_val % 1.0) * n
+    i0 = int(p) % n
+    i1 = (i0 + 1) % n
+    f = p - int(p)
+    c0, c1 = NEON_PALETTE[i0], NEON_PALETTE[i1]
+    return (
+        int(c0[0] + (c1[0] - c0[0]) * f),
+        int(c0[1] + (c1[1] - c0[1]) * f),
+        int(c0[2] + (c1[2] - c0[2]) * f),
+    )
 
 ROAD_KEYWORDS = ("motorway", "highway", "road", "expressway", "punjab", "pakistan", "(m-2)")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
@@ -680,7 +707,61 @@ def fetch_osrm_road_route(p1, p2, session):
     return None
 
 
+def _collapse_collinear_straight_chains(points, min_chain_km=GAP_THRESHOLD_KM):
+    """
+    Collapse ONLY 100% synthetic linear-interpolated straight-line chains
+    (>= 3 consecutive steps with ~0 deg turn angle, uniform step lengths, direct <= 35 km)
+    so real long motorway routes (e.g. RWP <-> LHR M-2) are never altered.
+    """
+    n = len(points)
+    if n < 4:
+        return points
+    out = [points[0]]
+    i = 0
+    while i < n - 1:
+        if points[i].get("mode") in ("flight", "flight_candidate"):
+            out.append(points[i + 1])
+            i += 1
+            continue
+        j = i + 1
+        b0 = bearing_deg(points[i]["lat"], points[i]["lon"], points[j]["lat"], points[j]["lon"])
+        seg0 = haversine_km(points[i]["lat"], points[i]["lon"], points[j]["lat"], points[j]["lon"])
+        if seg0 < 0.25 or points[j].get("mode") in ("flight", "flight_candidate"):
+            out.append(points[j])
+            i = j
+            continue
+        segs = [seg0]
+        sum_d = seg0
+        while j + 1 < n:
+            if points[j + 1].get("mode") in ("flight", "flight_candidate") or points[j].get("is_visit"):
+                break
+            seg_k = haversine_km(points[j]["lat"], points[j]["lon"], points[j + 1]["lat"], points[j + 1]["lon"])
+            if seg_k < 0.25 or abs(seg_k - seg0) > max(0.12, seg0 * 0.12):
+                break
+            bk = bearing_deg(points[j]["lat"], points[j]["lon"], points[j + 1]["lat"], points[j + 1]["lon"])
+            if turn_angle_deg(b0, bk) > 0.8:
+                break
+            segs.append(seg_k)
+            sum_d += seg_k
+            j += 1
+        steps = j - i
+        direct_d = haversine_km(points[i]["lat"], points[i]["lon"], points[j]["lat"], points[j]["lon"])
+        is_hw = any(
+            kw in (points[k].get("place", "").lower())
+            for k in (i, j)
+            for kw in ("motorway", "highway", "expressway", "m-1", "m-2", "m-3", "m-4", "m-5", "gt road")
+        )
+        if steps >= 4 and not is_hw and min_chain_km <= direct_d <= 12.0 and sum_d > 0 and (direct_d / sum_d) >= 0.9995:
+            out.append(points[j])
+            i = j
+        else:
+            out.append(points[i + 1])
+            i += 1
+    return out
+
+
 def maybe_interpolate_straight_lines(points, was_merged, year):
+    points = _collapse_collinear_straight_chains(points)
     gaps = []
     for i in range(1, len(points)):
         if points[i].get("mode") in ("flight", "flight_candidate") or points[i - 1].get("mode") in ("flight", "flight_candidate"):
@@ -1217,10 +1298,10 @@ def subdivide_long_ground_segments(points, max_step_km=4.0):
     return out
 
 
-def detect_hubs(points, radius_km=9.0, min_pts=24):
+def detect_hubs(points, radius_km=8.5, min_pts=6):
     """
-    Detect major city Hubs (central point + steady zoomed-in city framing).
-    Inside a hub (<= 9 km from center), the camera stays steadily locked and zoomed in.
+    Detect major & smaller city Hubs (central point + zoomed-in city framing matching initial zoom).
+    Inside a hub (<= 8.5 km from center), the camera stays steadily locked and zoomed in.
     """
     n = len(points)
     if n == 0:
@@ -1231,28 +1312,34 @@ def detect_hubs(points, radius_km=9.0, min_pts=24):
         c = (round(p["lat"] / 0.10), round(p["lon"] / 0.10))
         cells[c].append(i)
 
-    ranked_cells = sorted(cells.items(), key=lambda kv: len(kv[1]), reverse=True)
+    ranked_cells = sorted(
+        cells.items(),
+        key=lambda kv: len(kv[1]) + sum(8 for idx in kv[1] if points[idx].get("is_visit")),
+        reverse=True,
+    )
     hubs = []
     for _, idxs in ranked_cells:
-        if len(idxs) < max(12, min_pts // 2):
+        has_visit = any(points[idx].get("is_visit") or points[idx].get("dwell_min", 0.0) >= 15.0 for idx in idxs)
+        if len(idxs) < max(4, min_pts // 2) and not has_visit:
             break
         clat = float(np.mean([points[i]["lat"] for i in idxs]))
         clon = float(np.mean([points[i]["lon"] for i in idxs]))
-        if any(haversine_km(clat, clon, h["lat"], h["lon"]) < radius_km * 2.2 for h in hubs):
+        if any(haversine_km(clat, clon, h["lat"], h["lon"]) < radius_km * 2.1 for h in hubs):
             continue
         members = [i for i, p in enumerate(points) if haversine_km(p["lat"], p["lon"], clat, clon) <= radius_km]
-        if len(members) < min_pts:
+        m_visit = any(points[i].get("is_visit") or points[i].get("dwell_min", 0.0) >= 20.0 for i in members)
+        if len(members) < min_pts and not (m_visit and len(members) >= 3):
             continue
         hlat = float(np.mean([points[i]["lat"] for i in members]))
         hlon = float(np.mean([points[i]["lon"] for i in members]))
         lats_m = [points[i]["lat"] for i in members]
         lons_m = [points[i]["lon"] for i in members]
-        sp_lat = max(max(lats_m) - min(lats_m), 0.05)
-        sp_lon = max(max(lons_m) - min(lons_m), 0.05)
-        # Zoomed IN nicely inside city hubs (11.6 - 12.6)
-        hub_z = min(12.6, max(11.6, math.log2(360.0 / (sp_lon * 2.1)), math.log2(180.0 / (sp_lat * 2.1)) - 0.1))
+        sp_lat = max(max(lats_m) - min(lats_m), 0.04)
+        sp_lon = max(max(lons_m) - min(lons_m), 0.04)
+        # Zoomed IN crisply inside cities & small towns (12.9 - 13.6) matching opening zoom!
+        hub_z = min(13.6, max(12.9, math.log2(360.0 / (sp_lon * 1.65)), math.log2(180.0 / (sp_lat * 1.65))))
         hubs.append({"id": len(hubs), "lat": hlat, "lon": hlon, "zoom": hub_z, "count": len(members)})
-        if len(hubs) >= 16:
+        if len(hubs) >= 24:
             break
 
     hub_ids = [-1] * n
@@ -1320,7 +1407,7 @@ def compute_regime_zooms(points, hubs, hub_ids, z_off=0.0):
             fit_fz = min(7.8, max(5.6, math.log2((1080.0 / 256.0) * 360.0 / (sp_lon * 2.2)), math.log2((1920.0 / 256.0) * 180.0 / (sp_lat * 2.4))))
             z = fit_fz + min(0.25, z_off * 0.20)
         elif hid >= 0 and hid < len(hubs):
-            z = min(12.2, hubs[hid]["zoom"] + z_off * 0.40)
+            z = min(13.6, hubs[hid]["zoom"] + z_off * 0.45)
         else:
             i0 = max(0, i - 1)
             j0 = min(n - 1, j)
@@ -1337,7 +1424,7 @@ def compute_regime_zooms(points, hubs, hub_ids, z_off=0.0):
                 ),
             )
             z = fit_z + z_off * 0.28
-        z = max(5.2, min(12.6, z))
+        z = max(5.2, min(13.6, z))
         for k in range(i, j):
             reg_z[k] = z
         i = j
@@ -1379,7 +1466,8 @@ def _select_auto_plot_loops(points, seg_dists, cum_km, pin_hit_indices, hubs, hu
         follow_sec[i] = dt_s
 
     total_scenic_s = sum(follow_sec)
-    if montage_strength <= 0.0 or total_scenic_s <= 68.0:
+    total_km_all = cum_km[-1] if cum_km else 0.0
+    if montage_strength <= 0.0 or total_scenic_s <= 110.0 or total_km_all <= 2200.0:
         auto_plot = [bool(points[i].get("auto_plot_override") is True) for i in range(n)]
         auto_plot[0] = False
         return auto_plot, follow_sec
@@ -1814,10 +1902,10 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
                 ramp = ramp * ramp * (3.0 - 2.0 * ramp)
                 raw_spd[k] = 92.0 + 143.0 * ramp
             else:
-                # Long far-away inter-city stretches accelerate briskly and smoothly
+                # Long far-away inter-city stretches accelerate smoothly without overspeeding
                 ramp2 = min(1.0, (dh - 20.0) / 48.0)
                 ramp2 = ramp2 * ramp2 * (3.0 - 2.0 * ramp2)
-                raw_spd[k] = 235.0 + 170.0 * ramp2
+                raw_spd[k] = 205.0 + 105.0 * ramp2
 
     spd_smooth = _gaussian_smooth_1d(raw_spd, 6.0)
     init_zoom = _gaussian_smooth_1d(h_reg_z, 12.0)
@@ -1859,19 +1947,19 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
                     dt_list[k] /= (1.0 + (hw_sc - 1.0) * w_dist)
 
         # Stage 2: If still above target duration (e.g., 100% manual FOLLOW or dense city timeline),
-        # gently scale middle travel so Recommended stays around 60-90s max while keeping cities ~2x calmer than highways!
+        # scale middle travel cleanly so Smart Reel stays ~60-85s max (never 3-4 mins!).
         tot2 = sum(dt_list)
-        max_cap = tot_target * 1.25  # ~75s for 60s Smart Reel, ~125s for 100s Balanced (never 4 mins!)
+        max_cap = tot_target * 1.25  # ~75s for 60s Smart Reel, ~125s for 100s Balanced
         if tot2 > max_cap:
             mid_sum = sum(dt_list[k] for k in range(1, nh) if cum_t[k] > 3.0 and (tot - cum_t[k]) > 3.0)
             if mid_sum > 6.0:
                 fixed = tot2 - mid_sum
-                want_mid = max(mid_sum * 0.25, tot_target - fixed)
-                g_sc = min(3.8, mid_sum / max(want_mid, 1.0))
+                want_mid = max(mid_sum * 0.12, tot_target - fixed)
+                g_sc = min(12.0, mid_sum / max(want_mid, 1.0))
                 for k in range(1, nh):
                     if cum_t[k] > 3.0 and (tot - cum_t[k]) > 3.0:
                         # Protect city Hubs slightly more than open roads so relative rhythm holds cleanly
-                        k_sc = g_sc * (0.85 if eff_dh[k] <= 11.0 else 1.12)
+                        k_sc = g_sc * (0.85 if eff_dh[k] <= 11.0 else 1.15)
                         dt_list[k] /= max(1.0, k_sc)
 
     _compress_highways_only(hero_dt_sec, target_hero_s)
@@ -1895,7 +1983,18 @@ def build_dual_track(points, seg_dists, cum_km, auto_plot, pins, hubs, target_he
             wx2, wy2 = latlon_to_world(hero_pts[k]["lat"], hero_pts[k]["lon"], z)
             px_actual = math.hypot(wx2 - wx1, wy2 - wy1)
             if px_actual > 0.25:
-                hero_dt_sec[k] = max(0.004, px_actual / min(410.0, max(82.0, float(spd_smooth[k]))))
+                hero_dt_sec[k] = max(0.004, px_actual / min(330.0, max(78.0, float(spd_smooth[k]))))
+        _compress_highways_only(hero_dt_sec, target_hero_s)
+        # Hard cap: prevent any ground return leg (e.g. M-2 Motorway) from leaping > 620 px/s,
+        # while keeping Smart Reel / Balanced within target duration cap
+        for k in range(1, nh):
+            if hero_pts[k].get("mode") != "flight" and hero_pts[k - 1].get("mode") != "flight":
+                z = float(cam_zoom_at_seg[k - 1])
+                wx1, wy1 = latlon_to_world(hero_pts[k - 1]["lat"], hero_pts[k - 1]["lon"], z)
+                wx2, wy2 = latlon_to_world(hero_pts[k]["lat"], hero_pts[k]["lon"], z)
+                px_actual = math.hypot(wx2 - wx1, wy2 - wy1)
+                if px_actual > 0.25:
+                    hero_dt_sec[k] = max(hero_dt_sec[k], px_actual / 620.0)
         _compress_highways_only(hero_dt_sec, target_hero_s)
         hero_weights = [0.0] * nh
         for k in range(1, nh):
@@ -2610,8 +2709,8 @@ def synthesize_sfx_wav(wav_path, total_sec, intro_sec, outro_start_sec, ping_tim
         buf[s0:e0] += sig[s0 - start:e0 - start]
 
     if intro_sec > 0.5:
-        add_soft_swell(intro_sec * 0.85, 1.2, amp=0.055)
-    add_soft_swell(outro_start_sec + 0.45, 1.5, amp=0.045)
+        add_soft_swell(intro_sec * 0.85, 1.2, amp=0.115)
+    add_soft_swell(outro_start_sec + 0.45, 1.5, amp=0.095)
 
     # Pentatonic warm notes (C4, D4, E4, G4, A4) cycling gently so chimes feel musical, never repetitive
     notes = [261.63, 293.66, 329.63, 392.00, 440.00]
@@ -2631,7 +2730,7 @@ def synthesize_sfx_wav(wav_path, total_sec, intro_sec, outro_start_sec, ping_tim
             0.78 * np.sin(2.0 * math.pi * freq * t) * decay_f
             + 0.22 * np.sin(2.0 * math.pi * (freq * 2.0) * t) * decay_h
         )
-        sig = tone * attack * 0.075
+        sig = tone * attack * 0.18
         e0 = min(n_samples, start + n)
         buf[start:e0] += sig[:e0 - start]
 
@@ -3103,7 +3202,7 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
                 dh = haversine_km(dlat, dlon, h["lat"], h["lon"])
                 if dh < bd:
                     bd, bh = dh, h["id"]
-            if bd <= 10.5:
+            if bd <= 8.5:
                 h_hid[f] = bh
 
     # Fill tiny < 10-frame edge blips out of a Hub lock so zoom/pan never stutters at borders
@@ -3123,7 +3222,7 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
     tgt_lon = h_lons.copy()
     tgt_zoom = np.full(main_frames, 9.2, dtype=np.float64)
 
-    win_half = max(15, int(1.6 * fps))
+    win_half = max(10, int(0.85 * fps))
     f = 0
     while f < main_frames:
         j = f
@@ -3138,9 +3237,17 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
             tgt_zoom[f:j] = min(8.2, fz + min(0.25, z_off * 0.20))
         elif hid >= 0 and hid < len(hubs):
             h = hubs[hid]
-            tgt_lat[f:j] = h["lat"]
-            tgt_lon[f:j] = h["lon"]
-            tgt_zoom[f:j] = min(12.2, h["zoom"] + z_off * 0.40)
+            hz = min(13.6, h["zoom"] + z_off * 0.45)
+            for m in range(f, j):
+                dh = haversine_km(h_lats[m], h_lons[m], h["lat"], h["lon"])
+                if dh <= 1.8:
+                    follow = 0.0
+                else:
+                    u = min(1.0, (dh - 1.8) / 4.8)
+                    follow = (u * u * (3.0 - 2.0 * u)) * 0.94
+                tgt_lat[m] = h["lat"] + follow * (h_lats[m] - h["lat"])
+                tgt_lon[m] = h["lon"] + follow * (h_lons[m] - h["lon"])
+                tgt_zoom[m] = hz
         else:
             for m in range(f, j):
                 m0 = max(f, m - win_half)
@@ -3158,21 +3265,20 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
                 tgt_zoom[m] = fit_z + z_off * 0.28
         f = j
 
-    # Zero-phase Gaussian drone camera smoothing
-    cam_zoom = _gaussian_smooth_1d(tgt_zoom, 1.40 * fps)
-    cam_lat = _gaussian_smooth_1d(tgt_lat, 1.15 * fps)
-    cam_lon = _gaussian_smooth_1d(tgt_lon, 1.15 * fps)
+    # Zero-phase Gaussian drone camera smoothing (0.50s pan follows short excursions like Askari 11 / Airport!)
+    cam_zoom = _gaussian_smooth_1d(tgt_zoom, 1.15 * fps)
+    cam_lat = _gaussian_smooth_1d(tgt_lat, 0.50 * fps)
+    cam_lon = _gaussian_smooth_1d(tgt_lon, 0.50 * fps)
 
-    # Opening 2x zoom-out reveal (starts at double magnification, eases smoothly to normal zoom)
-    # and Ending 2x zoom-in arrival finale (eases smoothly to double magnification at the final stop)
-    in_dur = min(main_frames // 3, int(2.4 * fps))
+    # Opening crisp zoomed-in reveal (capped at 14.1 so Sentinel-2 tiles stay sharp) & Ending arrival
+    in_dur = min(main_frames // 3, int(2.6 * fps))
     if in_dur >= 6:
         for m in range(in_dur):
             u = m / max(in_dur - 1, 1)
             w_in = 1.0 - (u * u * (3.0 - 2.0 * u))
-            cam_zoom[m] = min(13.3, cam_zoom[m] + 1.0 * w_in)
-            cam_lat[m] = cam_lat[m] + (h_lats[0] - cam_lat[m]) * (0.80 * w_in)
-            cam_lon[m] = cam_lon[m] + (h_lons[0] - cam_lon[m]) * (0.80 * w_in)
+            cam_zoom[m] = min(14.1, cam_zoom[m] + 0.95 * w_in)
+            cam_lat[m] = cam_lat[m] + (h_lats[0] - cam_lat[m]) * (0.95 * w_in)
+            cam_lon[m] = cam_lon[m] + (h_lons[0] - cam_lon[m]) * (0.95 * w_in)
 
     out_dur = min(main_frames // 3, int(2.2 * fps))
     if out_dur >= 6:
@@ -3181,9 +3287,9 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
             m = start_end + k_e
             u = k_e / max(out_dur - 1, 1)
             w_out = u * u * (3.0 - 2.0 * u)
-            cam_zoom[m] = min(13.3, cam_zoom[m] + 1.0 * w_out)
-            cam_lat[m] = cam_lat[m] + (h_lats[-1] - cam_lat[m]) * (0.80 * w_out)
-            cam_lon[m] = cam_lon[m] + (h_lons[-1] - cam_lon[m]) * (0.80 * w_out)
+            cam_zoom[m] = min(13.9, cam_zoom[m] + 0.75 * w_out)
+            cam_lat[m] = cam_lat[m] + (h_lats[-1] - cam_lat[m]) * (0.88 * w_out)
+            cam_lon[m] = cam_lon[m] + (h_lons[-1] - cam_lon[m]) * (0.88 * w_out)
 
     # Guarantee 0 offscreen frames: gently pull camera if hero drifts near safe HUD margin, then polish
     nudged = False
@@ -3261,7 +3367,7 @@ def precompute_drone_camera(hero_pts, weights, hubs, z_off, start_w, main_frames
     }
 
 
-def render_video(points, year, cfg, prep=None):
+def render_video(points, year, cfg, prep=None, progress_cb=None):
     W, H, FPS = cfg["width"], cfg["height"], cfg["fps"]
     S = W / 1080.0
     intro_frames = int(round(cfg.get("intro_sec", 0.0) * FPS))
@@ -3365,9 +3471,9 @@ def render_video(points, year, cfg, prep=None):
     font_date = load_font(33 * S, bold=True)
     font_month = load_font(23 * S, bold=True)
     font_place = load_font(42 * S, bold=True)
-    font_pin = load_font(22 * S, bold=True)
-    font_osm_city = load_font(22 * S, bold=True)
-    font_osm_sub = load_font(18 * S, bold=False)
+    font_pin = load_font(24 * S, bold=True)
+    font_osm_city = load_font(32 * S, bold=True)
+    font_osm_sub = load_font(19 * S, bold=False)
     font_tag = load_font(34 * S, bold=True)
     font_intro_yr = load_font(96 * S, bold=True)
     font_intro_title = load_font(44 * S, bold=True)
@@ -3405,8 +3511,8 @@ def render_video(points, year, cfg, prep=None):
             "-stream_loop", "-1", "-i", cfg["music_file"],
             "-i", sfx_wav_path,
             "-filter_complex",
-            f"[1:a]volume=0.82,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5[m];"
-            f"[2:a]volume=0.85[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
+            f"[1:a]volume=0.72,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=2.5[m];"
+            f"[2:a]volume=1.35[s];[m][s]amix=inputs=2:duration=shortest:normalize=0[aout]",
             "-map", "0:v", "-map", "[aout]",
             *v_args,
             "-c:a", "aac", "-b:a", "192k",
@@ -3425,6 +3531,7 @@ def render_video(points, year, cfg, prep=None):
             "-i", sfx_wav_path,
             *v_args,
             "-c:a", "aac", "-b:a", "192k",
+            "-af", "volume=1.35",
             "-shortest", cfg["out_path"],
         ]
     else:
@@ -3481,8 +3588,9 @@ def render_video(points, year, cfg, prep=None):
         tier = lm["tier"]
         fnt = font_osm_city if tier == 1 else font_osm_sub
         lbl = lm["name"].upper() if tier == 1 else lm["name"]
-        col = (225, 238, 252, 215) if tier == 1 else (195, 210, 225, 175)
-        spr = render_text_sprite(lbl, fnt, fill=col, shadow_alpha=175, stroke=max(1, int(2 * S)), pad=5)
+        col = (245, 250, 255, 245) if tier == 1 else (200, 215, 230, 180)
+        st = max(2, int(3.0 * S)) if tier == 1 else max(1, int(2 * S))
+        spr = render_text_sprite(lbl, fnt, fill=col, shadow_alpha=215 if tier == 1 else 175, stroke=st, pad=6)
         if spr is not None:
             osm_sprites.append((lm, spr))
 
@@ -3490,16 +3598,19 @@ def render_video(points, year, cfg, prep=None):
     place_cache = {}
     km_cache = {}
 
-    # Precompute contiguous Hero polyline style runs
+    # Precompute contiguous Hero polyline style runs cycling smoothly along route distance (not months!)
+    hero_total_km_span = max(h_cum_km[-1], 1.0)
+    color_buckets = np.array([int((h_cum_km[k] / max(60.0, hero_total_km_span / 16.0)) * 2.0) for k in range(len(hero_pts))], dtype=np.int32)
     hero_runs = []
     ri = 1
     while ri < len(hero_pts):
-        m_i = int(months_arr[ri])
+        cb_i = int(color_buckets[ri])
         fl_i = bool(is_flight_arr[ri])
         rj = ri
-        while rj < len(hero_pts) and int(months_arr[rj]) == m_i and bool(is_flight_arr[rj]) == fl_i:
+        while rj < len(hero_pts) and int(color_buckets[rj]) == cb_i and bool(is_flight_arr[rj]) == fl_i:
             rj += 1
-        hero_runs.append((ri - 1, rj, m_i, fl_i))
+        col_i = neon_color_at(h_cum_km[ri] / max(360.0, hero_total_km_span * 0.85))
+        hero_runs.append((ri - 1, rj, col_i, fl_i))
         ri = rj
 
     # Pre-warm initial & Hub tiles cleanly in parallel
@@ -3546,6 +3657,8 @@ def render_video(points, year, cfg, prep=None):
             proc.stdin.write(intro_rgb.tobytes())
             if g_f % 5 == 0 or g_f == total_frames - 1:
                 print_progress(g_f + 1, total_frames, t0, prefix="Rendering ")
+                if progress_cb is not None:
+                    progress_cb(g_f + 1, total_frames, t0)
             continue
 
         f = g_f - intro_frames
@@ -3615,10 +3728,10 @@ def render_video(points, year, cfg, prep=None):
             wx, wy = latlon_to_world(lat, lon, cam_zoom)
             return (wx - cx + W * 0.5, wy - cy + H * 0.5)
 
-        w_halo_q = max(2, int(round(3.5 * S)))
-        w_mid = max(3, int(round(5.5 * S)))
-        w_hot = max(1, int(round(2.0 * S)))
-        w_auto = max(1, int(round(2.2 * S)))
+        w_halo_q = max(2, int(round(4.4 * S)))
+        w_mid = max(2, int(round(3.0 * S)))
+        w_hot = max(1, int(round(1.4 * S)))
+        w_auto = max(1, int(round(1.4 * S)))
 
         W_q, H_q = max(64, W // 4), max(64, H // 4)
         halo_q = np.zeros((H_q, W_q, 3), dtype=np.uint8)
@@ -3639,32 +3752,32 @@ def render_video(points, year, cfg, prep=None):
                 continue
             if auto_buf is None:
                 auto_buf = frame.copy()
-            col = MONTH_COLORS[lp["month"]]
+            col = neon_color_at((lp["reveal_w"] / max(total_w, 1e-6)) * 1.15)
             is_blooming = (prog < 1.0) and (f < main_frames)
-            h_gain = 0.10 if is_blooming else 0.05
+            h_gain = 0.14 if is_blooming else 0.07
             h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
             pts_lq = np.column_stack((np.rint(px_l[:k_end] * 0.25), np.rint(py_l[:k_end] * 0.25))).astype(np.int32)
             cv2.polylines(halo_q, [pts_lq], False, h_col, max(1, w_halo_q - 1), cv2.LINE_AA)
-            muted = (int(col[0] * 0.78), int(col[1] * 0.78), int(col[2] * 0.78))
-            b_col = (min(255, muted[0] + 40), min(255, muted[1] + 40), min(255, muted[2] + 40)) if is_blooming else muted
+            muted = (int(col[0] * 0.80), int(col[1] * 0.80), int(col[2] * 0.80))
+            b_col = (min(255, muted[0] + 45), min(255, muted[1] + 45), min(255, muted[2] + 45)) if is_blooming else muted
             cv2.polylines(auto_buf, [pts_l], False, b_col, w_auto, cv2.LINE_AA)
             if is_blooming:
                 bloom_tips.append((int(pts_l[-1, 0]), int(pts_l[-1, 1]), b_col))
 
         if auto_buf is not None:
-            cv2.addWeighted(frame, 0.72, auto_buf, 0.28, 0, dst=frame)
+            cv2.addWeighted(frame, 0.70, auto_buf, 0.30, 0, dst=frame)
         for tx_b, ty_b, tip_col in bloom_tips:
             if 0 <= tx_b < W and 0 <= ty_b < H:
-                cv2.circle(frame, (tx_b, ty_b), max(2, int(round(2.6 * S))), tip_col, -1, cv2.LINE_AA)
+                cv2.circle(frame, (tx_b, ty_b), max(2, int(round(2.4 * S))), tip_col, -1, cv2.LINE_AA)
 
-        # --- PASS 2: HERO TRACK (vivid glowing Car & Airplane routes) ---
+        # --- PASS 2: HERO TRACK (sleek thin neon Car & Airplane routes) ---
         n_drawn = drawn_upto + 1
         px_arr = wx0_arr[:n_drawn] * z_scale - cx + W * 0.5
         py_arr = wy0_arr[:n_drawn] * z_scale - cy + H * 0.5
         pts_int = np.column_stack((np.rint(px_arr), np.rint(py_arr))).astype(np.int32)
         pts_q = np.column_stack((np.rint(px_arr * 0.25), np.rint(py_arr * 0.25))).astype(np.int32)
 
-        for r0, r1, m_i, fl_i in hero_runs:
+        for r0, r1, run_col, fl_i in hero_runs:
             if r0 >= n_drawn - 1:
                 break
             e_idx = min(r1 + 1, n_drawn)
@@ -3673,38 +3786,38 @@ def render_video(points, year, cfg, prep=None):
             seg_pts = pts_int[r0:e_idx]
             if seg_pts[:, 0].max() < -60 or seg_pts[:, 0].min() > W + 60 or seg_pts[:, 1].max() < -60 or seg_pts[:, 1].min() > H + 60:
                 continue
-            col = (140, 235, 255) if fl_i else MONTH_COLORS[m_i]
+            col = (140, 235, 255) if fl_i else run_col
             recent = (f >= main_frames) or ((drawn_upto - e_idx) < 160)
             if fl_i:
-                h_gain = 0.48 if recent else 0.22
+                h_gain = 0.62 if recent else 0.28
                 h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
                 cv2.polylines(halo_q, [pts_q[r0:e_idx]], False, h_col, w_halo_q, cv2.LINE_AA)
                 f_col = (220, 248, 255) if recent else (130, 185, 205)
-                fw = max(2, int(round(4.0 * S)))
+                fw = max(2, int(round(3.2 * S)))
                 for k_f in range(0, len(seg_pts) - 1, 2):
                     cv2.line(frame, tuple(seg_pts[k_f]), tuple(seg_pts[k_f + 1]), f_col, fw, cv2.LINE_AA)
             else:
-                h_gain = 0.55 if recent else 0.25
+                h_gain = 0.72 if recent else 0.32
                 h_col = (int(col[0] * h_gain), int(col[1] * h_gain), int(col[2] * h_gain))
                 cv2.polylines(halo_q, [pts_q[r0:e_idx]], False, h_col, w_halo_q, cv2.LINE_AA)
-                b_col = col if recent else (int(col[0] * 0.65), int(col[1] * 0.65), int(col[2] * 0.65))
+                b_col = col if recent else (int(col[0] * 0.72), int(col[1] * 0.72), int(col[2] * 0.72))
                 cv2.polylines(frame, [seg_pts], False, b_col, w_mid, cv2.LINE_AA)
                 if recent and (f >= main_frames or (drawn_upto - e_idx) < 90):
-                    hot_col = (min(255, col[0] + 125), min(255, col[1] + 125), min(255, col[2] + 125))
+                    hot_col = (min(255, col[0] + 135), min(255, col[1] + 135), min(255, col[2] + 135))
                     cv2.polylines(frame, [seg_pts[-min(len(seg_pts), 90):]], False, hot_col, w_hot, cv2.LINE_AA)
 
         if f < main_frames:
             sx, sy = int(round(px_arr[drawn_upto])), int(round(py_arr[drawn_upto]))
             dx, dy = to_px(dot_lat, dot_lon)
             dx_i, dy_i = int(round(dx)), int(round(dy))
-            col = MONTH_COLORS[cur_dt.month - 1]
-            cv2.line(halo_q, (int(round(sx * 0.25)), int(round(sy * 0.25))), (int(round(dx * 0.25)), int(round(dy * 0.25))), (int(col[0] * 0.65), int(col[1] * 0.65), int(col[2] * 0.65)), w_halo_q + 1, cv2.LINE_AA)
+            col = neon_color_at(hero_km_now / max(360.0, hero_total_km_span * 0.85))
+            cv2.line(halo_q, (int(round(sx * 0.25)), int(round(sy * 0.25))), (int(round(dx * 0.25)), int(round(dy * 0.25))), (int(col[0] * 0.80), int(col[1] * 0.80), int(col[2] * 0.80)), w_halo_q + 1, cv2.LINE_AA)
             cv2.line(frame, (sx, sy), (dx_i, dy_i), col, w_mid + 1, cv2.LINE_AA)
-            cv2.line(frame, (sx, sy), (dx_i, dy_i), (255, 255, 255), w_hot + 1, cv2.LINE_AA)
+            cv2.line(frame, (sx, sy), (dx_i, dy_i), (255, 255, 255), w_hot, cv2.LINE_AA)
         else:
             dx, dy = to_px(dot_lat, dot_lon)
 
-        halo_q = cv2.GaussianBlur(halo_q, (0, 0), max(1.0, 2.0 * S))
+        halo_q = cv2.GaussianBlur(halo_q, (0, 0), max(1.2, 2.5 * S))
         halo_up = cv2.resize(halo_q, (W, H), interpolation=cv2.INTER_LINEAR)
         cv2.add(frame, halo_up, dst=frame)
 
@@ -3911,6 +4024,8 @@ def render_video(points, year, cfg, prep=None):
             break
         if g_f % 5 == 0 or g_f == total_frames - 1:
             print_progress(g_f + 1, total_frames, t0, prefix="Rendering ")
+            if progress_cb is not None:
+                progress_cb(g_f + 1, total_frames, t0)
 
     print("\n\n[Step 4/4] Finalizing MP4 encoding...")
     try:
@@ -3949,7 +4064,7 @@ def render_video(points, year, cfg, prep=None):
                 pass
 
 
-if __name__ == "__main__":
+def run_cli():
     os.system("cls" if os.name == "nt" else "clear")
     print("=" * 60)
     print("          TRAVEL TIMELINE VIDEO GENERATOR")
@@ -3999,3 +4114,481 @@ if __name__ == "__main__":
             continue
         else:
             break
+
+
+def _snap_gaps_non_interactive(points, progress_cb=None):
+    """Snap ground gaps > GAP_THRESHOLD_KM along OSRM roads without terminal prompts (for GUI)."""
+    points = _collapse_collinear_straight_chains(points)
+    gaps = []
+    for i in range(1, len(points)):
+        if points[i].get("mode") in ("flight", "flight_candidate") or points[i - 1].get("mode") in ("flight", "flight_candidate"):
+            continue
+        d = haversine_km(points[i - 1]["lat"], points[i - 1]["lon"], points[i]["lat"], points[i]["lon"])
+        if d > GAP_THRESHOLD_KM:
+            gaps.append((i, d))
+    if not gaps:
+        return points
+    session = requests.Session()
+    session.headers.update({"User-Agent": "TimelineRoadRouter/6.0"})
+    gap_set = {idx for idx, _ in gaps}
+    routed = [points[0]]
+    done = 0
+    for i in range(1, len(points)):
+        prev, curr = routed[-1], points[i]
+        if i in gap_set:
+            done += 1
+            if progress_cb:
+                progress_cb(done, len(gaps))
+            straight_d = haversine_km(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+            poly = fetch_osrm_road_route(prev, curr, session) if straight_d < 500.0 else None
+            time.sleep(0.20)
+            if poly and len(poly) > 2:
+                sampled = [poly[0]]
+                for lat, lon in poly[1:-1]:
+                    if haversine_km(sampled[-1][0], sampled[-1][1], lat, lon) >= 0.8:
+                        sampled.append((lat, lon))
+                n_s = len(sampled)
+                for k, (lat, lon) in enumerate(sampled[1:], start=1):
+                    frac = k / (n_s + 1)
+                    ts = prev["ts"] + frac * (curr["ts"] - prev["ts"])
+                    dt = datetime.fromtimestamp(ts, tz=prev["dt"].tzinfo)
+                    routed.append({
+                        "ts": ts, "dt": dt, "lat": lat, "lon": lon,
+                        "place": prev["place"] if frac < 0.5 else curr["place"],
+                        "mode": "ground", "is_visit": False, "dwell_min": 0.0,
+                    })
+        routed.append(curr)
+    return routed
+
+
+def launch_gui():
+    """Clean dark-mode Desktop GUI (Tkinter) for JSON selection, visual trip editing, and rendering."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+
+    BG = "#0d1117"
+    CARD = "#161b22"
+    FG = "#e6edf3"
+    MUTED = "#8b949e"
+    ACCENT = "#00e5ff"
+    BTN_BG = "#21262d"
+
+    root = tk.Tk()
+    root.title("MapTimeline Studio")
+    root.geometry("1040x760")
+    root.minsize(900, 660)
+    root.configure(bg=BG)
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TFrame", background=BG)
+    style.configure("Card.TFrame", background=CARD)
+    style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 10))
+    style.configure("Card.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 10))
+    style.configure("Title.TLabel", background=BG, foreground=ACCENT, font=("Segoe UI", 16, "bold"))
+    style.configure("Sub.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
+    style.configure("Treeview", background="#0f141b", fieldbackground="#0f141b", foreground=FG, rowheight=25, font=("Segoe UI", 9))
+    style.configure("Treeview.Heading", background="#21262d", foreground=ACCENT, font=("Segoe UI", 9, "bold"))
+    style.map("Treeview", background=[("selected", "#1f4f66")], foreground=[("selected", "#ffffff")])
+    style.configure("TProgressbar", troughcolor="#21262d", background=ACCENT, thickness=14)
+
+    state = {"prep": None, "year": datetime.now().year, "blocks": [], "busy": False, "last_out": None}
+
+    # --- Header ---
+    hdr = ttk.Frame(root, padding=(14, 10, 14, 4))
+    hdr.pack(fill="x")
+    ttk.Label(hdr, text="MAPTIMELINE STUDIO", style="Title.TLabel").pack(side="left")
+    ttk.Label(hdr, text="Neon Travel Recap Generator", foreground=MUTED, font=("Segoe UI", 10)).pack(side="left", padx=12)
+
+    # --- Step 1: Files & Load ---
+    top_card = ttk.Frame(root, style="Card.TFrame", padding=10)
+    top_card.pack(fill="x", padx=14, pady=6)
+    ttk.Label(top_card, text="1. Timeline JSON Files (multi-select or click Select All):", style="Card.TLabel", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+
+    file_list = tk.Listbox(top_card, selectmode="extended", height=4, bg="#0f141b", fg=FG, selectbackground="#1f4f66", bd=0, highlightthickness=1, highlightbackground="#30363d", font=("Segoe UI", 9))
+    file_list.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(0, 8))
+    top_card.columnconfigure(0, weight=1)
+
+    all_json_paths = []
+
+    def refresh_json_list(select_all=False):
+        nonlocal all_json_paths
+        file_list.delete(0, tk.END)
+        all_json_paths = []
+        cands = sorted(glob.glob(os.path.join(BASE_DIR, "*.json")))
+        if os.path.isdir(DATA_DIR):
+            cands.extend(sorted(glob.glob(os.path.join(DATA_DIR, "*.json"))))
+        for p in cands:
+            all_json_paths.append(p)
+            sz_kb = os.path.getsize(p) / 1024.0
+            file_list.insert(tk.END, f"{os.path.relpath(p, BASE_DIR)}  ({sz_kb:,.1f} KB)")
+        if select_all and all_json_paths:
+            file_list.selection_set(0, tk.END)
+        elif len(all_json_paths) == 1:
+            file_list.selection_set(0)
+
+    def browse_json():
+        picked = filedialog.askopenfilenames(title="Select Timeline JSON", filetypes=[("JSON files", "*.json")])
+        for p in picked:
+            if p not in all_json_paths:
+                all_json_paths.append(p)
+                sz_kb = os.path.getsize(p) / 1024.0
+                file_list.insert(tk.END, f"{os.path.basename(p)}  ({sz_kb:,.1f} KB)")
+                file_list.selection_set(tk.END)
+
+    f_btns = ttk.Frame(top_card, style="Card.TFrame")
+    f_btns.grid(row=1, column=3, sticky="ns")
+    tk.Button(f_btns, text="Select All", command=lambda: file_list.selection_set(0, tk.END), bg=BTN_BG, fg=FG, relief="flat", padx=10, pady=3).pack(fill="x", pady=2)
+    tk.Button(f_btns, text="Browse JSON...", command=browse_json, bg=BTN_BG, fg=FG, relief="flat", padx=10, pady=3).pack(fill="x", pady=2)
+
+    snap_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(top_card, text="Snap straight-line road gaps via OpenStreetMap (OSRM)", variable=snap_var, bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG, font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w", pady=(6, 0))
+    load_btn = tk.Button(top_card, text="Load & Analyze Trips", bg=ACCENT, fg="#001219", font=("Segoe UI", 10, "bold"), relief="flat", padx=14, pady=5)
+    load_btn.grid(row=2, column=3, sticky="e", pady=(6, 0))
+
+    # --- Step 2: Visual Trip Editor ---
+    mid_card = ttk.Frame(root, style="Card.TFrame", padding=10)
+    mid_card.pack(fill="both", expand=True, padx=14, pady=6)
+    mid_hdr = ttk.Frame(mid_card, style="Card.TFrame")
+    mid_hdr.pack(fill="x", pady=(0, 4))
+    ttk.Label(mid_hdr, text="2. Trip Blocks (Ctrl/Shift-click multiple rows to edit together):", style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(side="left")
+    summary_lbl = ttk.Label(mid_hdr, text="Load a timeline JSON to inspect FOLLOW vs AUTO-PLOT KMs.", style="Sub.TLabel")
+    summary_lbl.pack(side="right")
+
+    tree_frame = ttk.Frame(mid_card, style="Card.TFrame")
+    tree_frame.pack(fill="both", expand=True)
+    cols = ("idx", "dates", "label", "km", "mode")
+    tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
+    tree.heading("idx", text="#")
+    tree.heading("dates", text="Dates")
+    tree.heading("label", text="City / Trip Block")
+    tree.heading("km", text="Distance")
+    tree.heading("mode", text="Mode (* = manual)")
+    tree.column("idx", width=44, anchor="center", stretch=False)
+    tree.column("dates", width=130, anchor="w", stretch=False)
+    tree.column("label", width=430, anchor="w")
+    tree.column("km", width=105, anchor="e", stretch=False)
+    tree.column("mode", width=140, anchor="center", stretch=False)
+    vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=vsb.set)
+    tree.pack(side="left", fill="both", expand=True)
+    vsb.pack(side="right", fill="y")
+
+    ed_btns = ttk.Frame(mid_card, style="Card.TFrame")
+    ed_btns.pack(fill="x", pady=(6, 0))
+
+    def refresh_table():
+        tree.delete(*tree.get_children())
+        prep = state["prep"]
+        if not prep:
+            return
+        pts = prep["points"]
+        blocks = _build_trip_blocks(pts, prep["seg_dists"], prep["auto_reel"], prep.get("hub_ids"), prep.get("hubs"))
+        state["blocks"] = blocks
+        for bi, b in enumerate(blocks, start=1):
+            d0 = pts[b["i0"]]["dt"].strftime("%b %d")
+            d1 = pts[b["i1"]]["dt"].strftime("%b %d")
+            dates = d0 if d0 == d1 else f"{d0} - {d1}"
+            ov = _block_override_state(pts, b)
+            tag = b["mode"] if (ov == "AUTO" or b["mode"] == "FLIGHT") else f"{b['mode']} *"
+            tree.insert("", "end", iid=str(bi - 1), values=(bi, dates, b["label"], f"{b['km']:,.0f} km", tag))
+        tr_r = prep.get("track_reel", {})
+        f_km = tr_r.get("hero_cum_km", [0.0])[-1] if tr_r else 0.0
+        t_km = prep["cum_km"][-1]
+        a_km = max(0.0, t_km - f_km)
+        est_s = max(12, int(round((tr_r.get("hero_weights", [0.0])[-1] if tr_r else 0.0) / BASE_POINTER_RATE)))
+        summary_lbl.configure(text=f"Smart Reel: FOLLOW = {f_km:,.0f} km (~{fmt_eta(est_s)})  |  AUTO-PLOT = {a_km:,.0f} km  |  Total = {t_km:,.0f} km", foreground=ACCENT)
+        pace_labels_update()
+
+    def apply_mode_to_selected(target_state):
+        if state["busy"] or not state["prep"]:
+            return
+        sel = [int(i) for i in tree.selection()]
+        if not sel:
+            messagebox.showinfo("Select Rows", "Click or Ctrl/Shift-select one or more trip rows first.")
+            return
+        pts = [dict(p) for p in state["prep"]["points"]]
+        blocks = state["blocks"]
+        changed = 0
+        for idx_b in sel:
+            blk = blocks[idx_b]
+            if blk["mode"] == "FLIGHT":
+                continue
+            changed += 1
+            for j in range(blk["i0"], blk["i1"] + 1):
+                if target_state == "FOLLOW":
+                    pts[j]["auto_plot_override"] = False
+                elif target_state == "AUTO-PLOT":
+                    pts[j]["auto_plot_override"] = True
+                else:
+                    pts[j].pop("auto_plot_override", None)
+        if changed:
+            state["prep"] = prepare_timeline_render_data(pts)
+            refresh_table()
+
+    def rename_selected():
+        if state["busy"] or not state["prep"]:
+            return
+        sel = [int(i) for i in tree.selection()]
+        if not sel:
+            messagebox.showinfo("Select Rows", "Select a trip row to rename first.")
+            return
+        new_name = simpledialog.askstring("Rename Trip Block", "Enter new city / place name:", parent=root)
+        if not new_name or not new_name.strip():
+            return
+        pts = [dict(p) for p in state["prep"]["points"]]
+        blocks = state["blocks"]
+        for idx_b in sel:
+            blk = blocks[idx_b]
+            for j in range(blk["i0"], blk["i1"] + 1):
+                pts[j]["place"] = new_name.strip()
+        state["prep"] = prepare_timeline_render_data(pts)
+        refresh_table()
+
+    def save_clean_json():
+        if not state["prep"]:
+            return
+        save_dir = DATA_DIR if os.path.isdir(DATA_DIR) else BASE_DIR
+        out_json = filedialog.asksaveasfilename(initialdir=save_dir, initialfile="merged_timeline_clean.json", defaultextension=".json", filetypes=[("JSON files", "*.json")])
+        if not out_json:
+            return
+        pts = state["prep"]["points"]
+        t_km = state["prep"]["cum_km"][-1]
+        with open(out_json, "w", encoding="utf-8") as f:
+            json.dump({
+                "year": state["year"], "total_km": round(t_km, 2), "point_count": len(pts),
+                "points": [{
+                    "time": p["dt"].isoformat(), "lat": round(p["lat"], 6), "lon": round(p["lon"], 6), "place": p["place"],
+                    **({"mode": p["mode"]} if p.get("mode") == "flight" else {}),
+                    **({"is_visit": True, "dwell_min": round(p.get("dwell_min", 0.0), 1)} if p.get("is_visit") else {}),
+                    **({"auto_plot_override": p["auto_plot_override"]} if "auto_plot_override" in p else {}),
+                } for p in pts],
+            }, f, indent=2)
+        messagebox.showinfo("Saved", f"Saved cleaned timeline to:\n{out_json}")
+
+    tk.Button(ed_btns, text="Select All", command=lambda: tree.selection_set(tree.get_children()), bg=BTN_BG, fg=FG, relief="flat", padx=8, pady=4).pack(side="left", padx=(0, 6))
+    tk.Button(ed_btns, text="Force FOLLOW", command=lambda: apply_mode_to_selected("FOLLOW"), bg="#164e3f", fg="#ffffff", relief="flat", padx=10, pady=4).pack(side="left", padx=3)
+    tk.Button(ed_btns, text="Force AUTO-PLOT", command=lambda: apply_mode_to_selected("AUTO-PLOT"), bg="#3b2f63", fg="#ffffff", relief="flat", padx=10, pady=4).pack(side="left", padx=3)
+    tk.Button(ed_btns, text="Reset MIXED (Auto)", command=lambda: apply_mode_to_selected("AUTO"), bg=BTN_BG, fg=FG, relief="flat", padx=10, pady=4).pack(side="left", padx=3)
+    tk.Button(ed_btns, text="Rename...", command=rename_selected, bg=BTN_BG, fg=FG, relief="flat", padx=10, pady=4).pack(side="left", padx=6)
+    tk.Button(ed_btns, text="Save Clean JSON...", command=save_clean_json, bg=BTN_BG, fg=ACCENT, relief="flat", padx=10, pady=4).pack(side="right")
+
+    # --- Step 3: Video Settings & Render ---
+    bot_card = ttk.Frame(root, style="Card.TFrame", padding=10)
+    bot_card.pack(fill="x", padx=14, pady=(0, 10))
+
+    pace_var = tk.StringVar(value="Smart_Reel")
+    zoom_var = tk.StringVar(value="Close")
+    mode_var = tk.StringVar(value="Full")
+    io_var = tk.BooleanVar(value=True)
+    lbl_var = tk.BooleanVar(value=True)
+    sfx_var = tk.BooleanVar(value=True)
+    tag_var = tk.StringVar(value="A Year in Motion")
+    custom_sec_var = tk.StringVar(value="60")
+    music_var = tk.StringVar(value="None")
+
+    audio_map = {"None": None}
+    for ext in ("*.mp3", "*.m4a", "*.wav"):
+        for af in sorted(glob.glob(os.path.join(BASE_DIR, ext))):
+            audio_map[os.path.basename(af)] = af
+
+    r0 = ttk.Frame(bot_card, style="Card.TFrame")
+    r0.pack(fill="x", pady=2)
+    ttk.Label(r0, text="Pace:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+    rb_reel = tk.Radiobutton(r0, text="Smart Reel (Recommended)", variable=pace_var, value="Smart_Reel", bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG)
+    rb_bal = tk.Radiobutton(r0, text="Balanced", variable=pace_var, value="Balanced", bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG)
+    rb_scn = tk.Radiobutton(r0, text="Full Scenic", variable=pace_var, value="Full_Scenic", bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG)
+    rb_cus = tk.Radiobutton(r0, text="Custom (sec):", variable=pace_var, value="Custom", bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG)
+    for rb in (rb_reel, rb_bal, rb_scn, rb_cus):
+        rb.pack(side="left", padx=4)
+    tk.Entry(r0, textvariable=custom_sec_var, width=5, bg="#0f141b", fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=2)
+
+    def pace_labels_update():
+        prep = state["prep"]
+        if not prep:
+            return
+        sr = max(12, int(round(prep["weights_reel"][-1] / BASE_POINTER_RATE)))
+        sb = max(12, int(round(prep["weights_balanced"][-1] / BASE_POINTER_RATE)))
+        ss = max(12, int(round(prep["weights_scenic"][-1] / BASE_POINTER_RATE)))
+        rb_reel.configure(text=f"Smart Reel (~{fmt_eta(sr)})")
+        rb_bal.configure(text=f"Balanced (~{fmt_eta(sb)})")
+        rb_scn.configure(text=f"Full Scenic (~{fmt_eta(ss)})")
+
+    r1 = ttk.Frame(bot_card, style="Card.TFrame")
+    r1.pack(fill="x", pady=4)
+    ttk.Label(r1, text="Zoom:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+    for zv in ("Close", "Balanced", "Wide"):
+        tk.Radiobutton(r1, text=zv, variable=zoom_var, value=zv, bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG).pack(side="left", padx=4)
+    ttk.Label(r1, text="  Quality:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6))
+    for mv, ml in (("Full", "Full 1080p"), ("Test20", "20s Test 1080p"), ("Draft12", "12s Draft 540p")):
+        tk.Radiobutton(r1, text=ml, variable=mode_var, value=mv, bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG).pack(side="left", padx=4)
+
+    r2 = ttk.Frame(bot_card, style="Card.TFrame")
+    r2.pack(fill="x", pady=4)
+    for txt, var in (("Intro & Outro", io_var), ("City & Map Labels", lbl_var), ("Sound Effects", sfx_var)):
+        tk.Checkbutton(r2, text=txt, variable=var, bg=CARD, fg=FG, selectcolor="#0f141b", activebackground=CARD, activeforeground=FG).pack(side="left", padx=6)
+    ttk.Label(r2, text="  Subtitle:", style="Card.TLabel").pack(side="left", padx=(10, 4))
+    tk.Entry(r2, textvariable=tag_var, width=20, bg="#0f141b", fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=4)
+    ttk.Label(r2, text="  Music:", style="Card.TLabel").pack(side="left", padx=(10, 4))
+    ttk.Combobox(r2, textvariable=music_var, values=list(audio_map.keys()), state="readonly", width=18).pack(side="left")
+
+    r3 = ttk.Frame(bot_card, style="Card.TFrame")
+    r3.pack(fill="x", pady=(6, 0))
+    pbar = ttk.Progressbar(r3, mode="determinate", maximum=100)
+    pbar.pack(side="left", fill="x", expand=True, padx=(0, 10))
+    status_lbl = ttk.Label(r3, text="Ready.", style="Sub.TLabel", width=34)
+    status_lbl.pack(side="left", padx=(0, 8))
+    open_out_btn = tk.Button(r3, text="Open Outputs", command=lambda: os.startfile(OUTPUT_DIR) if os.path.isdir(OUTPUT_DIR) else None, bg=BTN_BG, fg=FG, relief="flat", padx=10, pady=5)
+    open_out_btn.pack(side="right", padx=(6, 0))
+    render_btn = tk.Button(r3, text="Render Video", bg=ACCENT, fg="#001219", font=("Segoe UI", 10, "bold"), relief="flat", padx=16, pady=5)
+    render_btn.pack(side="right")
+
+    def on_load():
+        if state["busy"]:
+            return
+        sel = file_list.curselection()
+        if not sel:
+            messagebox.showwarning("No File", "Select at least one timeline .json file.")
+            return
+        chosen = [all_json_paths[i] for i in sel]
+        state["busy"] = True
+        load_btn.configure(state="disabled")
+        render_btn.configure(state="disabled")
+        status_lbl.configure(text="Loading & analyzing GPS timeline...")
+        pbar["value"] = 0
+
+        def worker():
+            try:
+                pts, yr = load_timeline_points(chosen)
+                sess_loc = requests.Session()
+                sess_loc.headers.update({"User-Agent": "TimelineVideoRenderer/6.0"})
+                osm_loc = fetch_osm_map_landmarks(pts, sess_loc)
+                pts = verify_and_curve_flights(pts, osm_loc, curve_unrouted_ground=False)
+                if snap_var.get():
+                    def snap_cb(done_n, tot_n):
+                        root.after(0, lambda d=done_n, t=tot_n: (pbar.configure(value=int(100 * d / max(t, 1))), status_lbl.configure(text=f"Snapping roads {d}/{t}...")))
+                    pts = _snap_gaps_non_interactive(pts, progress_cb=snap_cb)
+                root.after(0, lambda: status_lbl.configure(text="Preparing Dual-Track & Hubs..."))
+                prep_res = prepare_timeline_render_data(pts)
+                def done_ui():
+                    state["prep"] = prep_res
+                    state["year"] = yr
+                    state["busy"] = False
+                    load_btn.configure(state="normal")
+                    render_btn.configure(state="normal")
+                    pbar["value"] = 100
+                    status_lbl.configure(text="Trips loaded! Review or click Render.")
+                    refresh_table()
+                root.after(0, done_ui)
+            except Exception as ex:
+                root.after(0, lambda e=ex: (setattr(state, "busy", False), state.update({"busy": False}), load_btn.configure(state="normal"), render_btn.configure(state="normal"), status_lbl.configure(text="Load failed."), messagebox.showerror("Error", str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_render():
+        if state["busy"] or not state["prep"]:
+            if not state["prep"]:
+                messagebox.showinfo("Load First", "Click 'Load & Analyze Trips' first.")
+            return
+        prep = state["prep"]
+        yr = state["year"]
+        pm = pace_var.get()
+        if pm == "Full_Scenic":
+            wm = "scenic"
+            full_s = max(12, int(round(prep["weights_scenic"][-1] / BASE_POINTER_RATE)))
+            slbl = "Full_Scenic"
+        elif pm == "Balanced":
+            wm = "balanced"
+            full_s = max(12, int(round(prep["weights_balanced"][-1] / BASE_POINTER_RATE)))
+            slbl = "Balanced"
+        elif pm == "Custom":
+            wm = "reel"
+            cs = custom_sec_var.get().strip()
+            full_s = max(12, int(cs)) if cs.isdigit() else max(12, int(round(prep["weights_reel"][-1] / BASE_POINTER_RATE)))
+            slbl = f"Custom_{full_s}s"
+        else:
+            wm = "reel"
+            full_s = max(12, int(round(prep["weights_reel"][-1] / BASE_POINTER_RATE)))
+            slbl = "Smart_Reel"
+
+        z_map = {"Close": 1.15, "Balanced": 0.0, "Wide": -0.75}
+        z_off = z_map.get(zoom_var.get(), 1.15)
+        use_io = io_var.get()
+        qm = mode_var.get()
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        if qm == "Draft12":
+            intro_s = 1.5 if use_io else 0.0
+            main_s = 8.5 if use_io else 10.0
+            outro_s = 2.0
+            w, h = 540, 960
+            test_m, qd = True, True
+            raw_out = os.path.join(OUTPUT_DIR, f"{yr}_travel_draft_12s_{slbl.lower()}.mp4")
+        elif qm == "Test20":
+            intro_s = 2.8 if use_io else 0.0
+            main_s = 14.0 if use_io else 16.0
+            outro_s = 3.2 if use_io else 4.0
+            w, h = 1080, 1920
+            test_m, qd = True, False
+            raw_out = os.path.join(OUTPUT_DIR, f"{yr}_travel_test_20s_{slbl.lower()}.mp4")
+        else:
+            intro_s = 2.8 if use_io else 0.0
+            main_s = full_s
+            outro_s = 7.0
+            w, h = 1080, 1920
+            test_m, qd = False, False
+            raw_out = os.path.join(OUTPUT_DIR, f"{yr}_travel.mp4")
+
+        out_p = unique_output_path(raw_out)
+        cfg = {
+            "full_main_sec": full_s, "weight_mode": wm, "intro_sec": intro_s, "main_sec": main_s,
+            "outro_sec": outro_s, "use_intro_outro": use_io, "zoom_offset": z_off,
+            "test_mode": test_m, "quick_draft": qd, "tagline": tag_var.get().strip() or "A Year in Motion",
+            "show_labels": lbl_var.get(), "width": w, "height": h, "fps": 30,
+            "use_sfx": sfx_var.get(), "music_file": audio_map.get(music_var.get()), "out_path": out_p,
+        }
+
+        state["busy"] = True
+        load_btn.configure(state="disabled")
+        render_btn.configure(state="disabled")
+        pbar["value"] = 0
+        status_lbl.configure(text="Starting render...")
+
+        def r_cb(cur_f, tot_f, t_start):
+            pct = 100.0 * cur_f / max(tot_f, 1)
+            el = max(time.time() - t_start, 0.01)
+            eta_s = (el / (cur_f / max(tot_f, 1)) - el) if cur_f > 5 else 0
+            txt = f"Rendering {pct:4.1f}% ({cur_f}/{tot_f}) ETA {fmt_eta(eta_s)}"
+            root.after(0, lambda p=pct, s=txt: (pbar.configure(value=p), status_lbl.configure(text=s)))
+
+        def worker():
+            try:
+                render_video(prep["points"], yr, cfg, prep=prep, progress_cb=r_cb)
+                def ok_ui():
+                    state["busy"] = False
+                    state["last_out"] = out_p
+                    load_btn.configure(state="normal")
+                    render_btn.configure(state="normal")
+                    pbar["value"] = 100
+                    status_lbl.configure(text=f"Saved: {os.path.basename(out_p)}")
+                    messagebox.showinfo("Render Complete", f"Video saved to:\n{out_p}")
+                root.after(0, ok_ui)
+            except Exception as ex:
+                root.after(0, lambda e=ex: (state.update({"busy": False}), load_btn.configure(state="normal"), render_btn.configure(state="normal"), status_lbl.configure(text="Render failed."), messagebox.showerror("Render Error", str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    load_btn.configure(command=on_load)
+    render_btn.configure(command=on_render)
+    refresh_json_list(select_all=False)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if "--cli" in sys.argv:
+        run_cli()
+    else:
+        try:
+            launch_gui()
+        except Exception as gui_err:
+            print(f"GUI unavailable ({gui_err}), switching to CLI mode...")
+            run_cli()

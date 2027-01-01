@@ -1,4 +1,18 @@
-# MapTimeline
+# MapTimeline *(v1 Python CLI — Discontinued)*
+
+> [!WARNING]
+> **Notice: This Python CLI version (v1) is discontinued and no longer maintained or updated.**
+>
+> **We have moved to MapTimeline Studio v2 (Web App)!**
+>
+> ### 👉 Try v2 Live on the Web: **[https://maptimeline.vercel.app/](https://maptimeline.vercel.app/)**
+>
+> * No Python downloads, no terminal setup, and **100% private** (runs directly in your browser).
+> * Faster hardware-accelerated MP4 export, interactive visual Trip Editor, 3D airplane animations, and active updates.
+
+---
+
+*(Archived v1 documentation kept below for reference only.)*
 
 Turn your Google Maps Timeline history into a **Full HD (1080×1920, 30 fps)** dark-satellite travel recap video—ready for Instagram Reels, YouTube Shorts, or TikTok.
 
